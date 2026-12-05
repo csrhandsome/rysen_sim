@@ -1,0 +1,10 @@
+/third_party/
+/.venv/
+/logs/
+__pycache__/
+*.egg-info/
+/build/
+/env/*/.venv/
+/assets/objects/DGN_5k/
+/assets/objects/*.tar.gz
+

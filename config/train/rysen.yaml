@@ -1,0 +1,32 @@
+# Run rysen-reorient train from the repository root.
+backend: isaacsim  # isaacsim or mujoco
+algorithm: ppo    # ppo or bptt
+steps: 2000000
+num_envs: 512
+seed: 0
+randomize: false
+output: null      # Defaults to logs/isaac-<algorithm> or logs/<algorithm>.
+
+task:
+  control_hz: 50
+  episode_seconds: 5.0
+  cube_edge: 0.05          # meters
+  cube_mass: 0.10          # kilograms
+  yaw_degrees: 90.0
+  tolerance_degrees: 12.0
+  success_hold_seconds: 0.20
+  action_scale_rad: 1.00
+  ema_alpha: 0.4
+  max_target_speed_rad_s: 2.0
+  drop_height: 0.01       # meters
+  max_cube_travel: 0.12   # meters
+
+ppo:
+  learning_rate: 0.0005
+  rollout_size: 512
+
+bptt:
+  model_learning_rate: 0.0005
+  actor_learning_rate: 0.0001
+  critic_learning_rate: 0.0003
+  imagination_horizon: 6

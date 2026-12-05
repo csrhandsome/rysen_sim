@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rysen-supermimic"
+version = "0.1.0"
+description = "Fixed-base Apex Hand cube reorientation and policy deployment"
+requires-python = ">=3.10,<3.14"
+dependencies = ["numpy>=1.24", "gymnasium>=1.0,<2", "PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+mujoco = ["mujoco>=3.10,<5"]
+rl = ["torch>=2.7,<3"]
+
+[project.scripts]
+rysen-reorient = "rysen_supermimic.cli:main"
+rysen-deploy = "rysen_supermimic.deploy.run:main"
+rysen0-train = "rysen_0.scripts.train:main"
+rysen0-play = "rysen_0.scripts.play:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
