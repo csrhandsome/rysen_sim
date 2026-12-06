@@ -18,6 +18,8 @@ rysen-reorient = "rysen_supermimic.cli:main"
 rysen-deploy = "rysen_supermimic.deploy.run:main"
 rysen0-train = "rysen_0.scripts.train:main"
 rysen0-play = "rysen_0.scripts.play:main"
+rysen0-eval = "rysen_0.scripts.eval_grasp:main"
+rysen-data = "rysen_data.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

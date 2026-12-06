@@ -34,9 +34,36 @@ from ...sensors.tactile import (
 from . import mdp
 
 
+def _default_num_envs() -> int:
+    """Scale default parallel environments based on GPU VRAM."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            if vram_gib >= 20.0:
+                return 1024
+            if vram_gib >= 12.0:
+                return 256
+    except Exception:
+        pass
+    return 128
+
+
 def rysen_grasp_lift_env_cfg(
     *,
     object_name: str = "cylinder",
+    object_kwargs: dict[str, object] | None = None,
+    contact_pos: tuple[float, float, float] | None = None,
+    pose_range: dict[str, tuple[float, float]] | None = None,
+    residual_scale: float = 0.20,
+    finger_ref_weight: float = -0.25,
+    grasp_cache_path: str | None = None,
+    perception_xy_noise: float = 0.0,
+    perception_yaw_noise: float = 0.0,
+    use_sustained_rewards: bool = False,
+    use_tactile_obs: bool = True,
+    num_envs: int | None = None,
     tactiles: bool = True,
     play: bool = False,
 ) -> ManagerBasedRlEnvCfg:
@@ -69,7 +96,7 @@ def rysen_grasp_lift_env_cfg(
         "last_action": ObservationTermCfg(func=last_action),
     }
 
-    if tactiles:
+    if tactiles and use_tactile_obs:
         actor_terms["tactile_619"] = ObservationTermCfg(
             func=tactile_point_normal_forces,
             params={"sensor_name": "tactile_619", "max_force_n": 10.0},
@@ -108,7 +135,7 @@ def rysen_grasp_lift_env_cfg(
         ),
     }
 
-    if tactiles:
+    if tactiles and use_tactile_obs:
         critic_terms["tactile_619"] = ObservationTermCfg(
             func=tactile_point_normal_forces,
             params={"sensor_name": "tactile_619", "max_force_n": 10.0},
@@ -127,16 +154,26 @@ def rysen_grasp_lift_env_cfg(
         "finger_residual": mdp.S1ResidualHandActionCfg(
             entity_name="robot",
             command_name="s1_ref",
-            residual_scale=0.20,
+            residual_scale=residual_scale,
             ema_alpha=0.4,
         )
     }
 
-    commands: dict[str, CommandTermCfg] = {
-        "s1_ref": mdp.S1GraspLiftCommandCfg(
-            robot_name="robot",
-            object_name="object",
-        )
+    cmd_cfg = mdp.S1GraspLiftCommandCfg(
+        robot_name="robot",
+        object_name="object",
+        grasp_cache_path=grasp_cache_path,
+        perception_xy_noise=perception_xy_noise,
+        perception_yaw_noise=perception_yaw_noise,
+    )
+    if contact_pos is not None:
+        cmd_cfg.contact_pos = contact_pos
+    commands: dict[str, CommandTermCfg] = {"s1_ref": cmd_cfg}
+
+    effective_pose_range = pose_range or {
+        "x": (-0.008, 0.008),
+        "y": (-0.008, 0.008),
+        "yaw": (-0.3, 0.3),
     }
 
     events: dict[str, EventTermCfg] = {
@@ -145,11 +182,11 @@ def rysen_grasp_lift_env_cfg(
             mode="reset",
         ),
         "randomize_object_pose": EventTermCfg(
-            func=mdp_events.reset_root_state_uniform,
+            func=mdp.reset_object_pose_world_yaw,
             mode="reset",
             params={
                 "asset_cfg": SceneEntityCfg("object"),
-                "pose_range": {"x": (-0.008, 0.008), "y": (-0.008, 0.008), "yaw": (-0.3, 0.3)},
+                "pose_range": effective_pose_range,
                 "velocity_range": {},
             },
         ),
@@ -191,7 +228,7 @@ def rysen_grasp_lift_env_cfg(
         ),
         "finger_ref": RewardTermCfg(
             func=mdp.finger_reference_penalty,
-            weight=-0.25,
+            weight=finger_ref_weight,
             params={"command_name": "s1_ref", "asset_cfg": finger_cfg},
         ),
         "action_l2": RewardTermCfg(
@@ -204,6 +241,16 @@ def rysen_grasp_lift_env_cfg(
             func=mdp.tactile_contact_coverage_reward,
             weight=1.0,
             params={"command_name": "s1_ref", "sensor_name": "tactile_619"},
+        )
+    if use_sustained_rewards:
+        rewards["sustained_lift"] = RewardTermCfg(
+            func=mdp.sustained_lift_reward,
+            weight=4.0,
+            params={"command_name": "s1_ref", "object_name": "object"},
+        )
+        rewards["action_rate"] = RewardTermCfg(
+            func=mdp.residual_action_rate_penalty,
+            weight=-0.01,
         )
 
     terminations: dict[str, TerminationTermCfg] = {
@@ -224,20 +271,19 @@ def rysen_grasp_lift_env_cfg(
     from mjlab.entity import EntityCfg
 
     scene = SceneCfg(
-        num_envs=128,
+        num_envs=4 if play else (num_envs if num_envs is not None else _default_num_envs()),
         env_spacing=0.8,
         entities={
             "table": EntityCfg(spec_fn=get_table_spec),
             "robot": get_apex_hand_cfg(tactiles=tactiles, wrist_dof=True),
-            "object": get_object_cfg(object_name),
+            "object": get_object_cfg(object_name, **(object_kwargs or {})),
         },
         sensors=sensors,
     )
 
     sim = SimulationCfg(
-        # Measured safe buffers for 619 tactile spheres on RTX 4070 Laptop GPU.
-        nconmax=768,
-        njmax=2560,
+        nconmax=1024,
+        njmax=4096,
         mujoco=MujocoCfg(
             timestep=0.002,
             integrator="implicitfast",
@@ -273,6 +319,13 @@ def rysen_grasp_lift_env_cfg(
 
 def rysen_grasp_lift_ppo_runner_cfg(
     experiment_name: str = "rysen0_grasp_lift",
+    *,
+    init_std: float = 0.05,
+    num_steps_per_env: int = 24,
+    max_iterations: int = 500,
+    gamma: float = 0.99,
+    entropy_coef: float = 0.003,
+    learning_rate: float = 5.0e-4,
 ) -> RslRlOnPolicyRunnerCfg:
     """Asymmetric Actor-Critic PPO config for Rysen APEX Grasp-Lift-Transfer."""
     return RslRlOnPolicyRunnerCfg(
@@ -282,7 +335,7 @@ def rysen_grasp_lift_ppo_runner_cfg(
             obs_normalization=True,
             distribution_cfg={
                 "class_name": "GaussianDistribution",
-                "init_std": 0.05,
+                "init_std": init_std,
                 "std_type": "scalar",
             },
         ),
@@ -295,12 +348,12 @@ def rysen_grasp_lift_ppo_runner_cfg(
             value_loss_coef=1.0,
             use_clipped_value_loss=True,
             clip_param=0.2,
-            entropy_coef=0.003,
+            entropy_coef=entropy_coef,
             num_learning_epochs=5,
             num_mini_batches=4,
-            learning_rate=5.0e-4,
+            learning_rate=learning_rate,
             schedule="adaptive",
-            gamma=0.99,
+            gamma=gamma,
             lam=0.95,
             desired_kl=0.01,
             max_grad_norm=1.0,
@@ -308,6 +361,6 @@ def rysen_grasp_lift_ppo_runner_cfg(
         experiment_name=experiment_name,
         logger="tensorboard",
         save_interval=50,
-        num_steps_per_env=24,
-        max_iterations=500,
+        num_steps_per_env=num_steps_per_env,
+        max_iterations=max_iterations,
     )

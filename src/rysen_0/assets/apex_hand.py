@@ -45,6 +45,15 @@ CONTACT_QUAT: tuple[float, float, float, float] = (
     float(2.0**-0.5),
     float(2.0**-0.5),
 )
+# Top-down tabletop palm orientation: Ry(+90 deg) maps local +x (inner palm) -> world -z (down),
+# local +z (fingers) -> world +x, local +y -> world +y, keeping wrist Euler XYZ away from gimbal lock.
+TOPDOWN_PALM_QUAT: tuple[float, float, float, float] = (
+    float(2.0**-0.5),
+    0.0,
+    float(2.0**-0.5),
+    0.0,
+)
+TOPDOWN_WRIST_ORIGIN: tuple[float, float, float] = (0.0, 0.0, 0.28)
 PALM_SHELL_OFFSET = 0.029
 
 # Thumb swung open (~90 deg) ready to approach a tabletop object from +x.
@@ -80,6 +89,7 @@ def get_apex_hand_spec(
     *,
     tactiles: bool = True,
     wrist_dof: bool = True,
+    wrist_origin: tuple[float, float, float] = DEFAULT_WRIST_ORIGIN,
     palm_quat: tuple[float, float, float, float] = CONTACT_QUAT,
     collision: Literal["convex_decomp"] = "convex_decomp",
 ) -> mujoco.MjSpec:
@@ -108,7 +118,7 @@ def get_apex_hand_spec(
     wrapper.modelfiledir = str(mesh_root)
 
     mount = wrapper.worldbody.add_body(
-        name="right_wrist_mount", pos=list(DEFAULT_WRIST_ORIGIN)
+        name="right_wrist_mount", pos=list(wrist_origin)
     )
     mount.mass = 0.05
     mount.inertia = [1e-4, 1e-4, 1e-4]
@@ -144,6 +154,8 @@ def get_apex_hand_cfg(
     *,
     tactiles: bool = True,
     wrist_dof: bool = True,
+    wrist_origin: tuple[float, float, float] = DEFAULT_WRIST_ORIGIN,
+    palm_quat: tuple[float, float, float, float] = CONTACT_QUAT,
     init_pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
     init_finger_pos: dict[str, float] | None = None,
 ) -> EntityCfg:
@@ -173,7 +185,12 @@ def get_apex_hand_cfg(
         ])
 
     return EntityCfg(
-        spec_fn=lambda: get_apex_hand_spec(tactiles=tactiles, wrist_dof=wrist_dof),
+        spec_fn=lambda: get_apex_hand_spec(
+            tactiles=tactiles,
+            wrist_dof=wrist_dof,
+            wrist_origin=wrist_origin,
+            palm_quat=palm_quat,
+        ),
         init_state=EntityCfg.InitialStateCfg(
             pos=(0.0, 0.0, 0.0),
             rot=(1.0, 0.0, 0.0, 0.0),
