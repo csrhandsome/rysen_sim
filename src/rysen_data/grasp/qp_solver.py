@@ -35,12 +35,35 @@ def batched_force_closure_qp(
     ext_wrench: torch.Tensor,
     ext_center: torch.Tensor,
     miu_coef: tuple[float, float] = (0.4, 0.01),
+    max_batch: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run Dexonomy's GPU-batched RELU-QP force-closure check."""
+    """Run Dexonomy's GPU-batched RELU-QP force-closure check in bounded chunks."""
     ensure_dexonomy_warp_ready()
     from dexonomy.qp.qp_batched import get_qp_error_batched
 
-    return get_qp_error_batched(pos_w, normal_w, ext_wrench, ext_center, miu_coef=miu_coef)
+    n_total = int(pos_w.shape[0])
+    if n_total == 0:
+        return (
+            torch.zeros((0, pos_w.shape[1], 3), dtype=pos_w.dtype, device=pos_w.device),
+            torch.zeros((0,), dtype=pos_w.dtype, device=pos_w.device),
+        )
+    if max_batch <= 0 or n_total <= max_batch:
+        return get_qp_error_batched(pos_w, normal_w, ext_wrench, ext_center, miu_coef=miu_coef)
+
+    forces_chunks: list[torch.Tensor] = []
+    err_chunks: list[torch.Tensor] = []
+    for start in range(0, n_total, max_batch):
+        end = min(start + max_batch, n_total)
+        f_chunk, err_chunk = get_qp_error_batched(
+            pos_w[start:end],
+            normal_w[start:end],
+            ext_wrench[start:end],
+            ext_center[start:end],
+            miu_coef=miu_coef,
+        )
+        forces_chunks.append(f_chunk)
+        err_chunks.append(err_chunk)
+    return torch.cat(forces_chunks, dim=0), torch.cat(err_chunks, dim=0)
 
 
 def _orthonormal_tangent_basis(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

@@ -1,6 +1,17 @@
-# Native Rysen APEX Visual-Tactile Interaction Data Production Pipeline Architecture
+# Native Rysen APEX Visual-Tactile Interaction Data Production Pipeline Architecture (`dexonomy-data`)
 
-This document records the verified engineering audit of all reference repositories, the native Rysen APEX hand and MuJoCo Warp simulation specifications, the Stage B synthesis route decision, and the algorithm-agnostic dataset schema (`rysen_v1.0`).
+This document records the architecture, reference project audits, native Rysen APEX MuJoCo-Warp specifications, and empirical iteration log for the **`dexonomy-data`** branch.
+
+## Branch Scope & Naming Convention
+
+All work on `dexonomy-data` focuses exclusively on **Dexonomy-to-Rysen visual-tactile interaction data processing**, organized into **two decoupled parts**:
+
+1. **Part 1 — Interpolation & Scripted Physical Execution** (already committed baseline):
+   - Stage A (`ObjectRegistry`, `GraspTaxonomyRegistry`) -> Stage B (`NativeApexGraspSynthesizer`) -> Stage C (8-stage SE(3) + 16-DoF minimum-jerk/SLERP motion planner) -> D1 `ScriptedExecutor` (open-loop reference tracking under full native physics).
+2. **Part 2 — RL-Based Physical Data Collection** (scalable closed-loop interaction generator):
+   - D2 `MultiObjectTrackingEnv` + `PhysicsStatePool` + asymmetric privileged PPO Teacher + `RLTrackingExecutor` (`execute-rl`) producing paired `(reference, physical execution)` trajectories under contact/perturbation diversity.
+
+> **Iteration Naming Convention**: Do **not** label ongoing iterations as `V1`, `V2`, `V3` (`V几`). Name experiments descriptively by mechanism/configuration (e.g., `t0_baseline`, `pregrasp_rsi`, `phys_rsi`, future `dr_mass_friction`, etc.) and append results chronologically to **Section 6.2 (RL Data Collection Iteration Log)** below.
 
 ---
 
@@ -90,7 +101,9 @@ Storage layout under `<dataset_dir>/`:
 
 ---
 
-## 6. Verified Benchmark Results (on `4090`, `mujoco 4.0.1` + `mujoco_warp 4.0.1`)
+## 6. Verified Benchmark Results & Iteration Log (on `4090`, `mujoco 4.0.1` + `mujoco_warp 4.0.1`)
+
+### 6.1 Part 1 — Robot, Registries, Planning & Scripted Baseline
 
 - **Robot & SE(3) Wrist Verification (`rysen-data inspect-robot`)**:
   - Native `apex_hand_right_convex_decomp_tactile.xml`: `21` hand joints (`16` active, `5` coupled via 1:1 `<equality><joint>`), `16` actuators (`kp=20.0, kv=0.17`, unidirectional `forcerange=[0, 1]` on 5 distal flex joints), `16` tactile pad bodies, `619` taxel spheres, `10` sites.
@@ -103,12 +116,47 @@ Storage layout under `<dataset_dir>/`:
   - `10/10` diverse DGN_5k objects covered (`100%`), `9/12` distinct grasp types succeeded, `47` physically verified `GraspCandidate`s generated.
 - **Stage C (`rysen-data plan-trajectories --episodes-per-grasp 2`)**:
   - Open-finger skeleton + standoff planning: `94/94` trajectories planned (`100%`, `0` planning failures).
-- **Stage D1 Scripted Execution Baseline (`rysen-data execute-scripted` + `validate-dataset`)**:
+- **Part 1 Execution Baseline (`rysen-data execute-scripted` + `validate-dataset`)**:
   - `94/94` episodes schema-valid (`S = T + 1`, finite arrays, `rysen_v1.0`).
-  - `27/94` (**28.72%**) physical execution success across `9_palmar_pinch` (`7/20`), `12_precision_disk` (`7/12`), `13_precision_sphere` (`8/20`), `11_power_sphere` (`2/8`), `27_quadpod` (`2/10`), `16_lateral` (`1/12`).
-  - Successful episode physical averages: `lift_height = 0.178 m`, `hold_slip = 0.00057 m`, `transfer_pos_err = 0.0108 m`, `peak_tactile_619 = 3.35 N`, `mean_object_force = 8.72 N`.
-- **Stage D2 Multi-Object RL Teacher (`rysen-data train-rl-teacher` + `execute-rl`)**:
-  - First 120-iteration run (`task-321`) revealed that `VariantEntityCfg` (`Simulation._init_with_variants`) compiles a copy of `scene.spec`, leaving `Entity.indexing.root_body_id == -1` unless `scene.compile()` is called prior to `scene.initialize()`.
-  - The 1-line `self.scene.compile()` fix has been applied locally in `src/rysen_data/execution/rl_env.py`, and `src/rysen_data/dataset/render.py` (`rysen-data render-video`) has been verified on a 1-clip D1 smoke render (`1088×576` H.264, `130` frames).
-  - Re-training/re-evaluating D2 with the `scene.compile()` fix and pulling the final showcase `.mp4` locally require `4090` (`100.105.129.9`) to come back online.
+  - **`27/94` (`28.72%`)** physical execution success across `9_palmar_pinch` (`7/20`), `12_precision_disk` (`7/12`), `13_precision_sphere` (`8/20`), `11_power_sphere` (`2/8`), `27_quadpod` (`2/10`), `16_lateral` (`1/12`).
+  - Successful episode physical averages: `lift_height = 0.178 m`, `hold_slip = 0.0006 m`, `transfer_pos_err = 0.0108 m`, `peak_tactile_619 = 3.35 N`, `mean_object_force = 8.72 N`.
+
+### 6.2 Part 2 — RL Data Collection Iteration Log (Strict `t=0` Paired Evaluation over Same 94 Trajectories)
+
+All evaluations below roll out strictly from `t=0` across all 94 trajectories with `include_619=True` and identical `EvalCriteriaConfig` criteria (`lift >= 0.10 m`, `hold_slip <= 0.045 m`, `transfer_err <= 0.075 m`, `sustained_contact_ratio >= 0.75`, `not dropped`).
+
+| Experiment ID | Key Configuration / Diagnostic Findings | Rollout Success (all 94 from `t=0`) | Notes / Key Metrics |
+|---|---|---:|---|
+| **`scripted` (Part 1 Baseline)** | Open-loop `ScriptedExecutor` | **27 / 94 (28.72%)** | `lift=0.178m`, `slip=0.0006m`, `terr=0.0108m`, `f_mean=8.72N` |
+| **`zero_residual` (Control)** | `execute-rl --zero-residual` | **25 / 94 (26.60%)** | `90/94` pass/fail agreement with `scripted` (`cmd pos/q16 diff = 0.0`) |
+| **`t0_baseline`** | Fixed `t=0` reset, `init_std=0.25`, `128 envs × 150 iters` | **9 / 94 (9.57%)** | Initial residual std perturbed valid grasps; fixed `VariantEntityCfg` `scene.compile()` ID bug |
+| **`pregrasp_rsi`** | Fixed `pregrasp` (`75%`) + `t=0` (`25%`), near-zero head init (`init_std=0.10`), `time_outs=True` | **20 / 94 (21.28%)** | Rescued `5` (`27_quadpod`, `9_palmar_pinch`); diagnostics revealed: (a) `rsl_rl` `time_outs=True` bootstrap caused `Mean value loss -> 3,605`, (b) `28/94` trajectories had `obj_disp > 2mm` by `pregrasp_t` (state mismatch), (c) pure force reward caused 4 single-thumb clamp regressions (`lost_contact=0.00` despite `12N` force) |
+| **`phys_rsi` (Current Best)** | **`50%` `t=0` + `50%` `PhysicsStatePool`** (curriculum over `pregrasp/close/lift/hold` real D1 snapshots), **`time_outs=False`**, online `metrics.py`-aligned accumulators & rolling-100 telemetry (`t0` vs `RSI`), multi-region gated contact & hold-slip reward, **`192 envs × 200 iters` (`1.84M` steps)** | **33 / 94 (35.11%)** | **+6.39% over Part 1 (`22.2%` relative gain)**; `94/94` schema valid; `lift=0.180m`, `slip=0.0030m`, `terr=0.0190m`, `f_mean=20.49N`, `f619=7.33N` |
+
+#### Supporting Audits for `phys_rsi`
+- **State Pool Restore Continuity (`src/rysen_data/execution/state_pool.py`)**: Extracted `300` snapshots across `94/94` trajectories (`pregrasp=94`, `close=89`, `lift=71`, `hold=46`; spanning both `d1_pass` and recoverable `d1_fail` states). Exact `t0` restore position error `0.00e+00 m` across all 16 audited snapshots; 15-step zero-residual drift on `pregrasp`/`lift`/`hold` remained `0.02–0.81 mm` with smooth force handoff (`lift: 8.31 -> 8.17 N`, `hold: 17.77 -> 17.82 N`).
+- **`4090` Full-Training Concurrency Benchmark (5-iter gatekeeper with optimizer, rollout storage, TensorBoard)**:
+  - `128 envs`: `750–797 SPS`, `11,639 / 24,564 MiB` VRAM
+  - **`192 envs` (selected)**: `1,022–1,145 SPS`, `17,283 / 24,564 MiB` VRAM (`>7.2 GiB` safety margin)
+  - `256 envs`: `1,208–1,361 SPS`, `22,717 / 24,564 MiB` VRAM (`~1.8 GiB` margin — tight against peak contacts)
+- **Paired `scripted` vs `RL phys_rsi` Breakdown (94 trajectories)**:
+  - **2×2 Contingency**: Both Pass = `17`, Regressed (`Scripted=1, RL=0`) = `10`, **Rescued (`Scripted=0, RL=1`) = `16`**, Both Fail = `51` (**union coverage = `43/94` = `45.7%`**).
+  - **By Grasp Type**: `9_palmar_pinch` `7/20 -> 14/20` (`2.0×`), `27_quadpod` `2/10 -> 5/10` (`2.5×`), `24_tip_pinch` `0/6 -> 2/6`, `11_power_sphere` `2/8 -> 3/8`, `16_lateral` `1/12 -> 1/12`, `13_precision_sphere` `8/20 -> 5/20`, `12_precision_disk` `7/12 -> 3/12`.
+  - **Single-Thumb Clamp Fix**: Single-region `lost_contact(0.00)` regressions with high lift+force dropped from `4` (`pregrasp_rsi`) to `1` (`phys_rsi`).
+
+#### Approach Residual and Grasp Acquisition Experiments
+
+- **`approach_gain_0` and `approach_gain_0.5`** used the `phys_rsi` checkpoint and scaled residual actions through pregrasp only. Each run passed **28/94 (29.79%)** under the same full t=0 criteria and validated **94/94** episode schemas. Each recovered two failures and lost seven passes relative to `phys_rsi`.
+- **Lift diagnosis.** Of the 49 `phys_rsi` episodes that failed the lift criterion, 39 never reached 3 cm during lift, eight reached 3–10 cm, and two reached 10 cm before dropping below it at the lift endpoint.
+- **`phys_rsi_midpoint`** passed **24/94 (25.53%)** using the iteration-100 checkpoint of `phys_rsi`. Compared with the scripted baseline it kept 14 passes, regressed 13, and rescued 10.
+- **`tabletop_tracking`** passed **27/94 (28.72%)**, with 94/94 schemas valid. It used the same `phys_rsi` checkpoint with a measured XY compensation capped at 12 mm before squeeze and faded through transfer.
+- **`grasp_acquisition`** passed **27/94 (28.72%)**, with 94/94 schemas valid. At the same 192 environments and 200 iterations as `phys_rsi`, it rewarded a second contact region, removed standalone total-force reward during close, and penalized tabletop drift during close and squeeze.
+- **`low_noise_finetune`** starts from the `phys_rsi` actor and critic with a fresh optimizer and an exploration standard deviation of 0.035. It uses the same reward as `phys_rsi`.
+- **`expanded_rsi`** uses the same fine-tuning recipe and adds 132 snapshots from 33 accepted RL rollouts to the 300 scripted snapshots. The 432-snapshot pool covers all 94 references and restores both the previous action and its running average for RL snapshots.
+- **`privileged_actor`** gives the teacher existing critic observations, including several future reference frames and simulated object properties. A 16-environment training smoke test passed.
+
+### 6.3 Local Acceptance Showcase Video
+
+- **Local Path**: `videos/rysen_data_pipeline_showcase.mp4` (`9.7 MB` / `10,136,657 bytes`, H.264 `1088×576`, `25 fps`, `815` frames / `32.6 s`)
+- **Contents**: 6 closed-loop `rl_teacher` (`dataset_rl_phys_rsi`) rollouts executed from `t=0` across 6 distinct DGN_5k objects and 6 distinct grasp types (`11_power_sphere` on `Creatine_Monohydrate`, `16_lateral` on `Nickelodeon_Michelangelo`, `24_tip_pinch` on `Court_Attitude`, `12_precision_disk` on `Razer_Abyssus`, `9_palmar_pinch` on `ddg_kit_HeringTin`, `27_quadpod` on `sem_DiscCase`), side-by-side with live MuJoCo EGL 3D view + 6-region object force / 619-taxel / wrist-wrench / actuator-torque telemetry HUD.
 

@@ -22,6 +22,7 @@ from ..robot.apex_model import (
 from ..schemas import GraspTaxonomyEntry
 
 DEFAULT_TAXONOMY_PATH = REPO_ROOT / "data" / "registries" / "grasp_taxonomy_registry.json"
+DEXONOMY33_TAXONOMY_PATH = REPO_ROOT / "data" / "registries" / "grasp_taxonomy_dexonomy33.json"
 
 # Phalanx skeleton segments in right_palm_link frame for collision checking.
 _SKELETON_BODY_PAIRS: tuple[tuple[str, str], ...] = (
@@ -424,18 +425,28 @@ def _project_contact_onto_pad(
             surf_nrm = -surf_nrm
         err = 0.0
     else:
-        pts, face_ids = trimesh.sample.sample_surface(pad_mesh, 1024)
+        pts, face_ids = trimesh.sample.sample_surface(pad_mesh, 1024, seed=0)
         all_pts = np.concatenate([pts, np.asarray(pad_mesh.vertices)], axis=0)
-        dists = np.linalg.norm(all_pts - local_hint_pos[None, :], axis=-1)
-        best = int(np.argmin(dists))
-        surf_pos = all_pts[best]
-        if best < len(face_ids):
-            surf_nrm = pad_mesh.face_normals[face_ids[best]]
+        all_nrms = np.concatenate(
+            [pad_mesh.face_normals[face_ids], np.asarray(pad_mesh.vertex_normals)], axis=0
+        )
+        dots = all_nrms @ hint_dir
+        good = dots > 0.2
+        if np.any(good):
+            cand_pts = all_pts[good]
+            cand_nrms = all_nrms[good]
+            dists = np.linalg.norm(cand_pts - local_hint_pos[None, :], axis=-1)
+            best = int(np.argmin(dists))
+            surf_pos = cand_pts[best]
+            surf_nrm = cand_nrms[best]
         else:
-            surf_nrm = pad_mesh.vertex_normals[best - len(face_ids)]
-        if np.dot(surf_nrm, hint_dir) < 0:
-            surf_nrm = -surf_nrm
-        err = float(dists[best])
+            dists = np.linalg.norm(all_pts - local_hint_pos[None, :], axis=-1)
+            best = int(np.argmin(dists))
+            surf_pos = all_pts[best]
+            surf_nrm = all_nrms[best]
+            if np.dot(surf_nrm, hint_dir) < 0:
+                surf_nrm = -surf_nrm
+        err = 0.0
     surf_nrm = surf_nrm / max(float(np.linalg.norm(surf_nrm)), 1e-8)
     return surf_pos.astype(np.float32), surf_nrm.astype(np.float32), err
 
@@ -536,11 +547,17 @@ def build_grasp_taxonomy_registry(output_json: Path = DEFAULT_TAXONOMY_PATH) -> 
 
 
 class GraspTaxonomyRegistry:
-    """Loader and lookup over the 12 native Rysen APEX grasp taxonomy entries."""
+    """Loader and lookup over native Rysen APEX grasp taxonomy entries (supports multiple templates per type)."""
 
     def __init__(self, entries: list[GraspTaxonomyEntry]) -> None:
-        self.entries = entries
-        self._by_type = {e.grasp_type: e for e in entries}
+        self.entries: list[GraspTaxonomyEntry] = []
+        self._by_type: dict[str, GraspTaxonomyEntry] = {}
+        self._by_type_lower: dict[str, GraspTaxonomyEntry] = {}
+        self._list_by_type: dict[str, list[GraspTaxonomyEntry]] = {}
+        self._list_by_type_lower: dict[str, list[GraspTaxonomyEntry]] = {}
+        self._template_ids: set[str] = set()
+        for entry in entries:
+            self.add_entry(entry)
 
     @classmethod
     def load(cls, path: Path = DEFAULT_TAXONOMY_PATH) -> GraspTaxonomyRegistry:
@@ -551,12 +568,52 @@ class GraspTaxonomyRegistry:
             entries = [GraspTaxonomyEntry.from_dict(r) for r in raw]
         return cls(entries)
 
+    def add_entry(self, entry: GraspTaxonomyEntry) -> None:
+        """Register an entry without duplicating template_id, keeping first entry as default .get() seed."""
+        if entry.template_id in self._template_ids:
+            return
+        self._template_ids.add(entry.template_id)
+        self.entries.append(entry)
+        self._by_type.setdefault(entry.grasp_type, entry)
+        self._by_type_lower.setdefault(entry.grasp_type.lower(), entry)
+        self._list_by_type.setdefault(entry.grasp_type, []).append(entry)
+        self._list_by_type_lower.setdefault(entry.grasp_type.lower(), []).append(entry)
+
+    def save(self, path: Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps([e.to_dict() for e in self.entries], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
     def get(self, grasp_type: str) -> GraspTaxonomyEntry:
-        return self._by_type[grasp_type]
+        if grasp_type in self._by_type:
+            return self._by_type[grasp_type]
+        key_l = grasp_type.lower()
+        if key_l in self._by_type_lower:
+            return self._by_type_lower[key_l]
+        raise KeyError(grasp_type)
+
+    def get_templates(self, grasp_type: str, *, valid_only: bool = True) -> list[GraspTaxonomyEntry]:
+        """Return all templates (seed + evolved) matching grasp_type."""
+        if grasp_type in self._list_by_type:
+            lst = self._list_by_type[grasp_type]
+        elif grasp_type.lower() in self._list_by_type_lower:
+            lst = self._list_by_type_lower[grasp_type.lower()]
+        else:
+            raise KeyError(grasp_type)
+        if not valid_only:
+            return list(lst)
+        return [e for e in lst if e.validation_status == "valid"]
 
     def list_types(self, *, valid_only: bool = True) -> list[str]:
-        return [
-            e.grasp_type
-            for e in self.entries
-            if (not valid_only or e.validation_status == "valid")
-        ]
+        seen: set[str] = set()
+        out: list[str] = []
+        for e in self.entries:
+            if valid_only and e.validation_status != "valid":
+                continue
+            if e.grasp_type not in seen:
+                seen.add(e.grasp_type)
+                out.append(e.grasp_type)
+        return out

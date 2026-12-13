@@ -1,8 +1,8 @@
-"""Physics-consistent multi-point Reference State Initialization (RSI) pool from D1 rollouts."""
+"""Physics-consistent multi-point Reference State Initialization (RSI) from rollouts."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ RSI_PHASE_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(RSI_PHASE_T
 
 @dataclass
 class PhysicsStateSnapshot:
-    """Complete physical & controller state snapshot from a real D1 MuJoCo rollout step."""
+    """Physical and controller state recorded during a MuJoCo rollout."""
 
     ref_idx: int
     phase_tag: str
@@ -42,10 +42,12 @@ class PhysicsStateSnapshot:
     prefix_hold_started: bool
     prefix_hold_rel0: np.ndarray  # (3,)
     prefix_hold_slip_max: float
+    previous_residual: np.ndarray
+    smoothed_residual: np.ndarray
 
 
 class PhysicsStatePool:
-    """Indexed multi-phase pool of physically consistent D1 trajectory snapshots."""
+    """Index physical rollout snapshots by reference and phase."""
 
     def __init__(
         self,
@@ -128,8 +130,11 @@ def build_state_pool_from_dataset(
     references: list[ReferenceTrajectory],
     *,
     contact_force_thresh_n: float = 0.10,
+    residual_ema_alpha: float = 0.60,
+    successful_only: bool = False,
+    filter_degraded: bool = False,
 ) -> PhysicsStatePool:
-    """Build multi-phase PhysicsStatePool directly from real D1 execution episodes."""
+    """Build a multi-phase state pool from recorded execution episodes."""
     dataset_dir = Path(dataset_dir).resolve()
     manifest_success: dict[str, bool] = {}
     manifest_path = dataset_dir / "manifest.jsonl"
@@ -155,6 +160,8 @@ def build_state_pool_from_dataset(
             continue
 
         d1_succ = manifest_success.get(ep_id, False)
+        if successful_only and not d1_succ:
+            continue
         with np.load(ep_path, allow_pickle=False) as d:
             phase_id = np.asarray(d["phase_id"], dtype=np.int32)
             obj_pos = np.asarray(d["object_pos"], dtype=np.float32)
@@ -171,6 +178,7 @@ def build_state_pool_from_dataset(
             act_w_quat = np.asarray(d["action_wrist_target_quat_wxyz"], dtype=np.float32)
             ctrl_applied = np.asarray(d["ctrl_applied"], dtype=np.float32)
             pad_f = np.asarray(d["tactile_pad_obj_force_w"], dtype=np.float32)
+            residuals = np.asarray(d["action_policy"], dtype=np.float32) if "action_policy" in d else None
 
         num_s = int(phase_id.shape[0])
         if num_s < 4:
@@ -189,31 +197,62 @@ def build_state_pool_from_dataset(
         pg_idx = np.where(phase_id == PHASE_TO_ID["pregrasp"])[0]
         if len(pg_idx) > 0:
             t_pg = int(pg_idx[0])
-            if np.isfinite(obj_pos[t_pg]).all() and obj_pos[t_pg, 2] >= init_obj_z - 0.04:
+            if filter_degraded:
+                pg_ok = (
+                    np.isfinite(obj_pos[t_pg]).all()
+                    and np.linalg.norm(obj_pos[t_pg, :2] - obj_pos[0, :2]) <= 0.025
+                    and obj_pos[t_pg, 2] >= init_obj_z - 0.015
+                )
+            else:
+                pg_ok = np.isfinite(obj_pos[t_pg]).all() and obj_pos[t_pg, 2] >= init_obj_z - 0.04
+            if pg_ok:
                 candidates_t.append(("pregrasp", t_pg))
         # 2. ~40% into close (active grasp formation, includes recoverable failures)
         cl_idx = np.where(phase_id == PHASE_TO_ID["close"])[0]
         if len(cl_idx) > 0:
             t_cl = int(cl_idx[min(len(cl_idx) - 1, int(0.4 * len(cl_idx)))])
-            if obj_pos[t_cl, 2] >= init_obj_z - 0.03:
+            if filter_degraded:
+                cl_ok = (
+                    np.linalg.norm(obj_pos[t_cl, :2] - obj_pos[0, :2]) <= 0.025
+                    and obj_pos[t_cl, 2] >= init_obj_z - 0.015
+                )
+            else:
+                cl_ok = obj_pos[t_cl, 2] >= init_obj_z - 0.03
+            if cl_ok:
                 candidates_t.append(("close", t_cl))
         # 3. ~25% into lift (object engaged and ascending)
         if len(lift_indices) > 0:
             t_lf = int(lift_indices[min(len(lift_indices) - 1, int(0.25 * len(lift_indices)))])
-            if obj_pos[t_lf, 2] >= init_obj_z - 0.01 and (active_regions[t_lf] >= 1 or d1_succ):
+            if filter_degraded:
+                lf_ok = d1_succ or (
+                    obj_pos[t_lf, 2] >= init_obj_z + 0.003
+                    and pad_mag_sum[t_lf] >= 0.10
+                    and active_regions[t_lf] >= 1
+                )
+            else:
+                lf_ok = obj_pos[t_lf, 2] >= init_obj_z - 0.01 and (active_regions[t_lf] >= 1 or d1_succ)
+            if lf_ok:
                 candidates_t.append(("lift", t_lf))
         # 4. hold start (stability / transfer recovery)
         ho_idx = np.where(phase_id == PHASE_TO_ID["hold"])[0]
         if len(ho_idx) > 0:
             t_ho = int(ho_idx[0])
-            if obj_pos[t_ho, 2] - init_obj_z >= 0.04 and active_regions[t_ho] >= 1:
+            min_ho_dz = 0.06 if filter_degraded else 0.04
+            if obj_pos[t_ho, 2] - init_obj_z >= min_ho_dz and active_regions[t_ho] >= 1:
                 candidates_t.append(("hold", t_ho))
+
+        if not candidates_t and filter_degraded and len(pg_idx) > 0:
+            t_pg = int(pg_idx[0])
+            if np.isfinite(obj_pos[t_pg]).all() and obj_pos[t_pg, 2] >= init_obj_z - 0.04:
+                candidates_t.append(("pregrasp", t_pg))
 
         if not candidates_t:
             continue
 
         ref_buckets: dict[str, list[PhysicsStateSnapshot]] = {}
-        for p_tag, t in candidates_t:
+        smoothed_residual = np.zeros(22, dtype=np.float32)
+        residual_step = 0
+        for p_tag, t in sorted(candidates_t, key=lambda candidate: candidate[1]):
             if t >= num_s - 1:
                 continue
             if t > 0:
@@ -224,6 +263,16 @@ def build_state_pool_from_dataset(
                 m_pos = wrist_pos[0].astype(np.float32)
                 m_quat = wrist_quat[0].astype(np.float32)
                 c16 = ref.finger_qpos_ref[0].astype(np.float32)
+
+            previous_residual = np.zeros_like(smoothed_residual)
+            if residuals is not None and t > 0:
+                for residual in residuals[residual_step:t]:
+                    smoothed_residual = (
+                        residual_ema_alpha * residual
+                        + (1.0 - residual_ema_alpha) * smoothed_residual
+                    )
+                residual_step = t
+                previous_residual = residuals[t - 1]
 
             (
                 pre_lift_h,
@@ -264,6 +313,8 @@ def build_state_pool_from_dataset(
                 prefix_hold_started=pre_hold_started,
                 prefix_hold_rel0=pre_hold_rel0,
                 prefix_hold_slip_max=pre_hold_slip,
+                previous_residual=previous_residual,
+                smoothed_residual=smoothed_residual.copy(),
             )
             ref_buckets.setdefault(p_tag, []).append(snap)
             phase_counts[p_tag] += 1
@@ -286,3 +337,85 @@ def build_state_pool_from_dataset(
         "d1_fail_snapshots": fail_counts,
     }
     return PhysicsStatePool(len(references), by_ref, summary)
+
+
+def add_successful_rollouts(
+    pool: PhysicsStatePool,
+    dataset_dir: Path,
+    references: list[ReferenceTrajectory],
+    *,
+    residual_ema_alpha: float,
+    filter_degraded: bool = False,
+) -> PhysicsStatePool:
+    extra = build_state_pool_from_dataset(
+        dataset_dir,
+        references,
+        residual_ema_alpha=residual_ema_alpha,
+        successful_only=True,
+        filter_degraded=filter_degraded,
+    )
+    if not extra.all_snapshots:
+        raise ValueError(f"No successful snapshots found in {dataset_dir}")
+    by_ref = {idx: {phase: list(snaps) for phase, snaps in phases.items()} for idx, phases in pool.by_ref.items()}
+    for idx, phases in extra.by_ref.items():
+        for phase, snaps in phases.items():
+            by_ref.setdefault(idx, {}).setdefault(phase, []).extend(snaps)
+    summary = {
+        **pool.summary,
+        "refs_covered": len(by_ref),
+        "total_snapshots": len(pool.all_snapshots) + len(extra.all_snapshots),
+        "phase_counts": {
+            phase: pool.summary["phase_counts"][phase] + extra.summary["phase_counts"][phase]
+            for phase in RSI_PHASE_TAGS
+        },
+        "additional_successful_rollouts": extra.summary,
+    }
+    return PhysicsStatePool(pool.num_refs, by_ref, summary)
+
+
+def slice_state_pool_for_references(
+    full_pool: PhysicsStatePool,
+    full_references: list[ReferenceTrajectory],
+    sub_references: list[ReferenceTrajectory],
+) -> PhysicsStatePool:
+    """Subset and re-index a preloaded PhysicsStatePool to match a shard's sub_references."""
+    old_idx_by_ref_id = {ref.ref_id: idx for idx, ref in enumerate(full_references)}
+    sub_by_ref: dict[int, dict[str, list[PhysicsStateSnapshot]]] = {}
+    phase_counts = {p: 0 for p in RSI_PHASE_TAGS}
+    pass_counts = {p: 0 for p in RSI_PHASE_TAGS}
+    fail_counts = {p: 0 for p in RSI_PHASE_TAGS}
+    refs_covered = 0
+
+    for new_idx, ref in enumerate(sub_references):
+        old_idx = old_idx_by_ref_id.get(ref.ref_id)
+        if old_idx is None:
+            continue
+        phase_map = full_pool.by_ref.get(old_idx)
+        if not phase_map:
+            continue
+        ref_buckets: dict[str, list[PhysicsStateSnapshot]] = {}
+        for p_tag, snaps in phase_map.items():
+            remapped = [replace(snap, ref_idx=new_idx) for snap in snaps]
+            if not remapped:
+                continue
+            ref_buckets[p_tag] = remapped
+            phase_counts[p_tag] += len(remapped)
+            for snap in remapped:
+                if snap.d1_success:
+                    pass_counts[p_tag] += 1
+                else:
+                    fail_counts[p_tag] += 1
+        if ref_buckets:
+            sub_by_ref[new_idx] = ref_buckets
+            refs_covered += 1
+
+    summary = {
+        **full_pool.summary,
+        "refs_total": len(sub_references),
+        "refs_covered": refs_covered,
+        "total_snapshots": int(sum(phase_counts.values())),
+        "phase_counts": phase_counts,
+        "d1_pass_snapshots": pass_counts,
+        "d1_fail_snapshots": fail_counts,
+    }
+    return PhysicsStatePool(len(sub_references), sub_by_ref, summary)

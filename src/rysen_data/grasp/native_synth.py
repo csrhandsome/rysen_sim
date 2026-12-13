@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 import torch
 import trimesh
 
-from ..registry.grasp_taxonomy import DEFAULT_TAXONOMY_PATH, GraspTaxonomyRegistry
+from ..registry.grasp_taxonomy import DEFAULT_TAXONOMY_PATH, GraspTaxonomyRegistry, _SKELETON_BODY_PAIRS
 from ..registry.object_registry import build_object_mjspec
 from ..robot.apex_model import (
     ACTIVE_FINGER_JOINTS,
@@ -20,6 +20,7 @@ from ..robot.apex_model import (
     ACTUATOR_KP,
     ALL_HAND_JOINTS,
     COUPLING_PAIRS,
+    FINGER_NAMES,
     PULL_ONLY_JOINTS,
     active_to_all_21_qpos,
     all_21_to_active_16_qpos,
@@ -37,21 +38,35 @@ from .qp_solver import (
 @dataclass
 class SynthConfig:
     device: str = "cuda:0"
-    n_init_points: int = 256
+    n_init_points: int = 512
     n_init_inplane: int = 8
     opt_steps: int = 100
-    n_coarse_keep: int = 10
+    n_coarse_keep: int = 32
     table_z: float = 0.0
-    min_table_clearance_m: float = 0.008
-    max_coarse_dist_m: float = 0.028
-    max_coarse_normal_err: float = 1.0
-    max_coarse_qp_err: float = 0.65
+    min_table_clearance_m: float = 0.005
+    max_coarse_dist_m: float = 0.032
+    max_coarse_normal_err: float = 1.1
+    max_coarse_qp_err: float = 0.75
+    max_refine_qp_err: float = 0.45
+    squeeze_force_scale: float = 6.0
     refine_outer_steps: int = 20
     refine_substeps: int = 10
+    pregrasp_inflate_margin_m: float = 0.035
+    pregrasp_inflate_steps: int = 18
     pregrasp_backoff_m: float = 0.045
     pregrasp_finger_open_rad: float = 0.28
     validate_eval_steps: int = 180
-    lift_check_height_m: float = 0.08
+    lift_check_height_m: float = 0.14
+
+
+def _body_to_region(body_name: str) -> str:
+    b = body_name.removeprefix("hand/")
+    if "palm" in b:
+        return "palm"
+    for f in FINGER_NAMES:
+        if f"_{f}_" in b or b.startswith(f"right_{f}"):
+            return f
+    return b
 
 
 def _sample_surface_inits(
@@ -108,8 +123,10 @@ def _prepare_contact_frame(
     return rot_c2h, trans_c2h, hand_cpn_c
 
 
-def _build_refinement_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tuple[mujoco.MjModel, mujoco.MjData, dict[str, Any]]:
-    """Build CPU MuJoCo scene with unmodified native APEX couplings + fixed object + table."""
+def _build_refinement_scene(
+    obj: ObjectRecord, obj_pose_w: list[float], table_z: float = 0.0
+) -> tuple[mujoco.MjModel, mujoco.MjData, dict[str, Any]]:
+    """Build CPU MuJoCo refinement scene with native APEX couplings + loose mocap weld + fixed object."""
     spec = mujoco.MjSpec()
     spec.option.timestep = 0.002
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -120,7 +137,7 @@ def _build_refinement_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tuple
         name="table",
         type=mujoco.mjtGeom.mjGEOM_PLANE,
         size=[2.0, 2.0, 0.1],
-        pos=[0.0, 0.0, 0.0],
+        pos=[0.0, 0.0, table_z],
         condim=1,
     )
 
@@ -132,14 +149,15 @@ def _build_refinement_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tuple
     hand_frame = spec.worldbody.add_frame()
     spec.attach(hand_spec, prefix="hand/", frame=hand_frame)
 
-    spec.worldbody.add_body(name="wrist_mocap", mocap=True, pos=[0.0, 0.0, 0.3], quat=[1.0, 0.0, 0.0, 0.0])
+    spec.worldbody.add_body(name="wrist_mocap", mocap=True, pos=[0.0, 0.0, table_z + 0.3], quat=[1.0, 0.0, 0.0, 0.0])
     eq = spec.add_equality(
         type=mujoco.mjtEq.mjEQ_WELD,
         objtype=mujoco.mjtObj.mjOBJ_BODY,
         name1="wrist_mocap",
         name2="hand/right_palm_link",
     )
-    eq.solimp = [0.05, 0.95, 0.001, 0.5, 2.0]
+    # Loose mocap weld matching Dexonomy MuJoCo_OptCfg so palm adjusts smoothly during spring pull.
+    eq.solimp = [0.01, 0.095, 1.0, 0.5, 2.0]
     eq.solref = [0.02, 1.0]
     eq.data[:11] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 
@@ -148,10 +166,25 @@ def _build_refinement_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tuple
     spec.attach(obj_spec, prefix="obj/", frame=obj_frame)
 
     m = spec.compile()
+    obj_geom_id_list = [i for i in range(m.ngeom) if m.geom(i).name.startswith("obj/")]
+    hand_geom_id_list = [i for i in range(m.ngeom) if m.geom(i).name.startswith("hand/")]
+    table_geom_id = m.geom("table").id
+    for gid in obj_geom_id_list + hand_geom_id_list:
+        m.geom_margin[gid] = 0.0
+        m.geom_solimp[gid][:5] = [0.9, 0.99, 0.001, 0.5, 2.0]
+        m.geom_solref[gid][:2] = [0.005, 1.0]
+    m.geom_margin[table_geom_id] = 0.003
+
     d = mujoco.MjData(m)
     mujoco.mj_forward(m, d)
 
     act_map = {m.actuator(i).name.removeprefix("hand/"): i for i in range(m.nu)}
+    body_ids = {
+        m.body(i).name.removeprefix("hand/"): i
+        for i in range(m.nbody)
+        if m.body(i).name.startswith("hand/")
+    }
+    body_to_region = {name: _body_to_region(name) for name in body_ids}
     meta = {
         "palm_body_id": m.body("hand/right_palm_link").id,
         "palm_qadr": m.jnt_qposadr[m.joint("hand/right_palm_free").id],
@@ -160,17 +193,19 @@ def _build_refinement_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tuple
         "active_qadr_16": [m.jnt_qposadr[m.joint(f"hand/{j}").id] for j in ACTIVE_FINGER_JOINTS],
         "active_vadr_16": [m.jnt_dofadr[m.joint(f"hand/{j}").id] for j in ACTIVE_FINGER_JOINTS],
         "act_ids_16": [act_map[f"act_{j}"] for j in ACTIVE_FINGER_JOINTS],
-        "body_ids": {name: m.body(f"hand/{name}").id for name in set(
-            [m.body(i).name.removeprefix("hand/") for i in range(m.nbody) if m.body(i).name.startswith("hand/")]
-        )},
-        "obj_geom_ids": {i for i in range(m.ngeom) if m.geom(i).name.startswith("obj/")},
-        "table_geom_id": m.geom("table").id,
-        "hand_geom_ids": {i for i in range(m.ngeom) if m.geom(i).name.startswith("hand/")},
+        "body_ids": body_ids,
+        "body_to_region": body_to_region,
+        "obj_geom_id_list": obj_geom_id_list,
+        "obj_geom_ids": set(obj_geom_id_list),
+        "table_geom_id": table_geom_id,
+        "hand_geom_ids": set(hand_geom_id_list),
     }
     return m, d, meta
 
 
-def _build_native_eval_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tuple[mujoco.MjModel, mujoco.MjData, dict[str, Any]]:
+def _build_native_eval_scene(
+    obj: ObjectRecord, obj_pose_w: list[float], table_z: float = 0.0
+) -> tuple[mujoco.MjModel, mujoco.MjData, dict[str, Any]]:
     """Build unmodified native APEX + dynamic object + table under real gravity (-9.81 m/s^2)."""
     spec = mujoco.MjSpec()
     spec.option.timestep = 0.002
@@ -185,7 +220,7 @@ def _build_native_eval_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tupl
         name="table",
         type=mujoco.mjtGeom.mjGEOM_PLANE,
         size=[2.0, 2.0, 0.1],
-        pos=[0.0, 0.0, 0.0],
+        pos=[0.0, 0.0, table_z],
         condim=3,
         friction=[1.0, 0.01, 0.001],
     )
@@ -198,7 +233,7 @@ def _build_native_eval_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tupl
     hand_frame = spec.worldbody.add_frame()
     spec.attach(hand_spec, prefix="hand/", frame=hand_frame)
 
-    spec.worldbody.add_body(name="wrist_mocap", mocap=True, pos=[0.0, 0.0, 0.3], quat=[1.0, 0.0, 0.0, 0.0])
+    spec.worldbody.add_body(name="wrist_mocap", mocap=True, pos=[0.0, 0.0, table_z + 0.3], quat=[1.0, 0.0, 0.0, 0.0])
     eq = spec.add_equality(
         type=mujoco.mjtEq.mjEQ_WELD,
         objtype=mujoco.mjtObj.mjOBJ_BODY,
@@ -214,6 +249,11 @@ def _build_native_eval_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tupl
     spec.attach(obj_spec, prefix="obj/", frame=obj_frame)
 
     m = spec.compile()
+    for gid in range(m.ngeom):
+        if m.geom(gid).name.startswith("hand/"):
+            m.geom_friction[gid][0] = min(float(m.geom_friction[gid][0]), 0.95)
+            m.geom_friction[gid][1] = min(float(m.geom_friction[gid][1]), 0.005)
+            m.geom_friction[gid][2] = min(float(m.geom_friction[gid][2]), 0.0001)
     d = mujoco.MjData(m)
     mujoco.mj_forward(m, d)
 
@@ -228,8 +268,101 @@ def _build_native_eval_scene(obj: ObjectRecord, obj_pose_w: list[float]) -> tupl
         "act_ids_16": [act_map[f"act_{j}"] for j in ACTIVE_FINGER_JOINTS],
         "hand_geom_ids": {i for i in range(m.ngeom) if m.geom(i).name.startswith("hand/")},
         "obj_geom_ids": {i for i in range(m.ngeom) if m.geom(i).name.startswith("obj/")},
+        "table_geom_id": m.geom("table").id,
     }
     return m, d, meta
+
+
+def _measure_tactile_pad_regions(
+    m_eval: mujoco.MjModel,
+    d_eval: mujoco.MjData,
+    meta_eval: dict[str, Any],
+    force_thresh_n: float = 0.12,
+) -> tuple[int, int, set[str]]:
+    """Count total hand-object contacts and active tactile-pad regions above force threshold."""
+    total_ho_contacts = 0
+    reg_forces: dict[str, float] = {}
+    cf = np.zeros(6, dtype=np.float64)
+    for ci in range(d_eval.ncon):
+        c = d_eval.contact[ci]
+        g1, g2 = int(c.geom1), int(c.geom2)
+        in_h1 = g1 in meta_eval["hand_geom_ids"]
+        in_h2 = g2 in meta_eval["hand_geom_ids"]
+        in_o1 = g1 in meta_eval["obj_geom_ids"]
+        in_o2 = g2 in meta_eval["obj_geom_ids"]
+        if not ((in_h1 and in_o2) or (in_h2 and in_o1)):
+            continue
+        total_ho_contacts += 1
+        hb = m_eval.body(m_eval.geom_bodyid[g1 if in_h1 else g2]).name.removeprefix("hand/")
+        if "tactile" not in hb:
+            continue
+        mujoco.mj_contactForce(m_eval, d_eval, ci, cf)
+        fn = abs(float(cf[0]))
+        reg = _body_to_region(hb)
+        reg_forces[reg] = reg_forces.get(reg, 0.0) + fn
+    active_tactile_regions = {reg for reg, fsum in reg_forces.items() if fsum >= force_thresh_n}
+    return total_ho_contacts, len(active_tactile_regions), active_tactile_regions
+
+
+def _collect_opt_contacts(
+    m_opt: mujoco.MjModel,
+    d_opt: mujoco.MjData,
+    meta_opt: dict[str, Any],
+    *,
+    obj_query_margin: float | None = None,
+) -> tuple[dict[str, Any], float, float]:
+    """Collect real hand-object contacts (normal directed hand -> obj), min hand-table dist, and min hand-hand dist."""
+    prev_margins = None
+    if obj_query_margin is not None:
+        prev_margins = [float(m_opt.geom_margin[gid]) for gid in meta_opt["obj_geom_id_list"]]
+        for gid in meta_opt["obj_geom_id_list"]:
+            m_opt.geom_margin[gid] = obj_query_margin
+        mujoco.mj_forward(m_opt, d_opt)
+
+    ho_pos: list[np.ndarray] = []
+    ho_nrm: list[np.ndarray] = []
+    ho_dist: list[float] = []
+    ho_bodies: list[str] = []
+    min_ht_dist = 1.0
+    min_hh_dist = 1.0
+
+    for ci in range(d_opt.ncon):
+        c = d_opt.contact[ci]
+        g1, g2 = int(c.geom1), int(c.geom2)
+        in_h1 = g1 in meta_opt["hand_geom_ids"]
+        in_h2 = g2 in meta_opt["hand_geom_ids"]
+        in_o1 = g1 in meta_opt["obj_geom_ids"]
+        in_o2 = g2 in meta_opt["obj_geom_ids"]
+        if (in_h1 and in_o2) or (in_h2 and in_o1):
+            # Orient normal consistently from hand -> object (pushing into object).
+            if in_h1:
+                nrm = c.frame[0:3].copy()
+                hb = m_opt.body(m_opt.geom_bodyid[g1]).name.removeprefix("hand/")
+            else:
+                nrm = -c.frame[0:3].copy()
+                hb = m_opt.body(m_opt.geom_bodyid[g2]).name.removeprefix("hand/")
+            nrm /= max(float(np.linalg.norm(nrm)), 1e-8)
+            ho_pos.append((c.pos - 0.5 * c.dist * nrm).copy())
+            ho_nrm.append(nrm)
+            ho_dist.append(float(c.dist))
+            ho_bodies.append(hb)
+        elif (in_h1 and g2 == meta_opt["table_geom_id"]) or (in_h2 and g1 == meta_opt["table_geom_id"]):
+            min_ht_dist = min(min_ht_dist, float(c.dist))
+        elif in_h1 and in_h2:
+            min_hh_dist = min(min_hh_dist, float(c.dist))
+
+    if prev_margins is not None:
+        for gid, mv in zip(meta_opt["obj_geom_id_list"], prev_margins):
+            m_opt.geom_margin[gid] = mv
+        mujoco.mj_forward(m_opt, d_opt)
+
+    ho_c = {
+        "pos": np.stack(ho_pos, axis=0) if ho_pos else np.zeros((0, 3), dtype=np.float64),
+        "normal": np.stack(ho_nrm, axis=0) if ho_nrm else np.zeros((0, 3), dtype=np.float64),
+        "dist": np.asarray(ho_dist, dtype=np.float64),
+        "bodies": ho_bodies,
+    }
+    return ho_c, min_ht_dist, min_hh_dist
 
 
 def _compute_coupling_aware_squeeze(
@@ -242,30 +375,35 @@ def _compute_coupling_aware_squeeze(
     grasp_finger_16: np.ndarray,
     obj_com_w: np.ndarray,
     obj_mass_kg: float,
-) -> np.ndarray:
-    """Compute 16-DoF squeeze targets respecting 1:1 <equality> couplings and pull-only limits."""
-    ext_wrench = np.array([0.0, 0.0, -max(obj_mass_kg * 9.81, 1.5), 0.0, 0.0, 0.0], dtype=np.float64)
-    forces_w, _ = solve_single_contact_qp(
+    squeeze_force_scale: float = 6.0,
+) -> tuple[np.ndarray, float]:
+    """Compute 16-DoF squeeze targets from real contacts respecting 1:1 couplings & pull-only limits."""
+    g_force = max(float(obj_mass_kg) * 9.81, 0.5)
+    ext_wrench = np.array([0.0, 0.0, -g_force, 0.0, 0.0, 0.0], dtype=np.float64)
+    forces_w, qp_res = solve_single_contact_qp(
         contact_pos_w,
         contact_nrm_w,
         ext_wrench,
         obj_com_w,
-        mu=0.5,
+        mu=0.6,
         max_normal_force=6.0,
-        min_total_force=2.0,
+        min_total_force=1.5 * g_force,
     )
+    qp_rel_err = float(qp_res / max(g_force, 1e-6))
+
+    sqz_forces = forces_w * float(squeeze_force_scale)
+    f_norms = np.linalg.norm(sqz_forces, axis=-1, keepdims=True)
+    sqz_forces = np.where(f_norms > 8.0, sqz_forces * (8.0 / np.maximum(f_norms, 1e-8)), sqz_forces)
 
     qfrc_target = np.zeros(m.nv, dtype=np.float64)
     for i, bname in enumerate(contact_bodies):
         bid = meta["body_ids"].get(bname)
         if bid is None:
             continue
-        # Force exerted by object onto hand is -forces_w[i]; to push into object, apply +forces_w[i]
-        # in the direction pushing against the object surface.
         mujoco.mj_applyFT(
             m,
             d,
-            forces_w[i].astype(np.float64),
+            sqz_forces[i].astype(np.float64),
             np.zeros(3, dtype=np.float64),
             contact_pos_w[i].astype(np.float64),
             bid,
@@ -283,12 +421,44 @@ def _compute_coupling_aware_squeeze(
     for i, jname in enumerate(ACTIVE_FINGER_JOINTS):
         delta = tau_by_joint[jname] / ACTUATOR_KP
         if jname in PULL_ONLY_JOINTS:
-            # Unidirectional pull-only actuator: never command negative squeeze delta.
-            delta = float(np.clip(max(delta, 0.04), 0.02, 0.25))
+            delta = float(np.clip(max(delta, 0.04), 0.04, 0.30))
         else:
-            delta = float(np.clip(delta, -0.10, 0.18))
+            delta = float(np.clip(delta, -0.12, 0.25))
         squeeze_16[i] = float(np.clip(squeeze_16[i] + delta, ACTIVE_JOINT_LOWER[i], ACTIVE_JOINT_UPPER[i]))
-    return squeeze_16
+    return squeeze_16, qp_rel_err
+
+
+def _eval_pose_clearance(
+    m_eval: mujoco.MjModel,
+    d_eval: mujoco.MjData,
+    meta_eval: dict[str, Any],
+    wrist_pose: np.ndarray,
+    finger_16: np.ndarray,
+    obj_pose_w: list[float],
+) -> tuple[float, float]:
+    """Measure exact (min_hand_obj_dist, min_hand_table_dist) at zero margin in eval scene."""
+    q21 = active_to_all_21_qpos(finger_16)
+    mujoco.mj_resetData(m_eval, d_eval)
+    d_eval.qpos[meta_eval["palm_qadr"] : meta_eval["palm_qadr"] + 7] = wrist_pose
+    d_eval.qpos[meta_eval["obj_qadr"] : meta_eval["obj_qadr"] + 7] = np.asarray(obj_pose_w, dtype=np.float64)
+    for idx, qadr in enumerate(meta_eval["hand_qadr_21"]):
+        d_eval.qpos[qadr] = float(q21[idx])
+    mujoco.mj_forward(m_eval, d_eval)
+
+    min_ho = 1.0
+    min_ht = 1.0
+    for ci in range(d_eval.ncon):
+        c = d_eval.contact[ci]
+        g1, g2 = int(c.geom1), int(c.geom2)
+        in_h1 = g1 in meta_eval["hand_geom_ids"]
+        in_h2 = g2 in meta_eval["hand_geom_ids"]
+        in_o1 = g1 in meta_eval["obj_geom_ids"]
+        in_o2 = g2 in meta_eval["obj_geom_ids"]
+        if (in_h1 and in_o2) or (in_h2 and in_o1):
+            min_ho = min(min_ho, float(c.dist))
+        elif (in_h1 and g2 == meta_eval["table_geom_id"]) or (in_h2 and g1 == meta_eval["table_geom_id"]):
+            min_ht = min(min_ht, float(c.dist))
+    return min_ho, min_ht
 
 
 def _compute_collision_free_pregrasp(
@@ -301,15 +471,14 @@ def _compute_collision_free_pregrasp(
     contact_nrm_w: np.ndarray,
     cfg: SynthConfig,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Back wrist out along inward contact axis and open fingers, verifying >= 1.5 cm clearance."""
-    mean_inward = contact_nrm_w.mean(axis=0)
+    """Fallback geometric backoff + finger opening if margin inflation is constrained."""
+    mean_inward = contact_nrm_w.mean(axis=0) if len(contact_nrm_w) > 0 else np.zeros(3)
     norm = float(np.linalg.norm(mean_inward))
     if norm < 1e-6:
         palm_rot = Rotation.from_quat(grasp_wrist_pose[3:7], scalar_first=True).as_matrix()
         backoff_dir = -palm_rot[:, 0]
     else:
         backoff_dir = -(mean_inward / norm)
-    # Bias slightly upward so backoff never pushes fingers into the table.
     backoff_dir[2] = max(backoff_dir[2], 0.25)
     backoff_dir /= max(float(np.linalg.norm(backoff_dir)), 1e-8)
 
@@ -325,41 +494,88 @@ def _compute_collision_free_pregrasp(
             )
         )
 
-    q21_pre = active_to_all_21_qpos(pre_finger)
     best_pose = grasp_wrist_pose.copy()
-    best_dist = -1.0
-    for scale in (1.0, 1.4, 1.8):
+    best_clear = -1.0
+    for scale in (0.6, 1.0, 1.4, 1.8):
         cand_pose = grasp_wrist_pose.copy()
         cand_pose[:3] += backoff_dir * (cfg.pregrasp_backoff_m * scale)
-        cand_pose[2] = max(cand_pose[2], cfg.table_z + 0.04)
-
-        mujoco.mj_resetData(m_eval, d_eval)
-        d_eval.qpos[meta_eval["palm_qadr"] : meta_eval["palm_qadr"] + 7] = cand_pose
-        d_eval.qpos[meta_eval["obj_qadr"] : meta_eval["obj_qadr"] + 7] = np.asarray(obj_pose_w, dtype=np.float64)
-        for idx, qadr in enumerate(meta_eval["hand_qadr_21"]):
-            d_eval.qpos[qadr] = float(q21_pre[idx])
-        mujoco.mj_forward(m_eval, d_eval)
-
-        min_ho = 1.0
-        min_ht = 1.0
-        for ci in range(d_eval.ncon):
-            c = d_eval.contact[ci]
-            g1, g2 = c.geom1, c.geom2
-            in_h1 = g1 in meta_eval["hand_geom_ids"]
-            in_h2 = g2 in meta_eval["hand_geom_ids"]
-            in_o1 = g1 in meta_eval["obj_geom_ids"]
-            in_o2 = g2 in meta_eval["obj_geom_ids"]
-            if (in_h1 and in_o2) or (in_h2 and in_o1):
-                min_ho = min(min_ho, float(c.dist))
-            elif (in_h1 and not in_h2 and not in_o2) or (in_h2 and not in_h1 and not in_o1):
-                min_ht = min(min_ht, float(c.dist))
+        cand_pose[2] = max(cand_pose[2], cfg.table_z + 0.03)
+        min_ho, min_ht = _eval_pose_clearance(
+            m_eval, d_eval, meta_eval, cand_pose, pre_finger, obj_pose_w
+        )
         min_clear = min(min_ho, min_ht)
-        if min_clear >= 0.015:
+        if min_ho >= 0.015 and min_ht >= 0.003:
             return cand_pose, pre_finger, min_clear
-        if min_clear > best_dist:
-            best_dist = min_clear
+        if min_clear > best_clear:
+            best_clear = min_clear
             best_pose = cand_pose
-    return best_pose, pre_finger, best_dist
+    return best_pose, pre_finger, best_clear
+
+
+def _compute_inflated_pregrasp(
+    m_opt: mujoco.MjModel,
+    d_opt: mujoco.MjData,
+    meta_opt: dict[str, Any],
+    m_eval: mujoco.MjModel,
+    d_eval: mujoco.MjData,
+    meta_eval: dict[str, Any],
+    grasp_wrist_pose: np.ndarray,
+    grasp_finger_16: np.ndarray,
+    obj_pose_w: list[float],
+    contact_nrm_w: np.ndarray,
+    cfg: SynthConfig,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Dexonomy physics-based obj_margin inflation pregrasp with clearance verification."""
+    n_steps = max(2, cfg.pregrasp_inflate_steps)
+    prev_margins = [float(m_opt.geom_margin[gid]) for gid in meta_opt["obj_geom_id_list"]]
+    try:
+        for ii in range(n_steps):
+            curr_margin = cfg.pregrasp_inflate_margin_m * min((ii + 1) / (n_steps * 0.7), 1.0)
+            for gid in meta_opt["obj_geom_id_list"]:
+                m_opt.geom_margin[gid] = curr_margin
+            d_opt.qfrc_applied[:] = 0.0
+            d_opt.xfrc_applied[:] = 0.0
+            for idx, qadr in enumerate(meta_opt["active_qadr_16"]):
+                d_opt.ctrl[meta_opt["act_ids_16"][idx]] = float(d_opt.qpos[qadr])
+            d_opt.qvel[:] = 0.0
+            for _sub in range(cfg.refine_substeps):
+                mujoco.mj_step(m_opt, d_opt)
+            d_opt.qvel[:] = 0.0
+
+        mujoco.mj_forward(m_opt, d_opt)
+        palm_pos = d_opt.xpos[meta_opt["palm_body_id"]].copy()
+        palm_rot = d_opt.xmat[meta_opt["palm_body_id"]].reshape(3, 3).copy()
+        inf_wrist = np.concatenate(
+            [palm_pos, Rotation.from_matrix(palm_rot).as_quat(scalar_first=True)]
+        )
+        inf_q21 = np.array([d_opt.qpos[q] for q in meta_opt["hand_qadr_21"]], dtype=np.float32)
+        inf_q16 = np.clip(all_21_to_active_16_qpos(inf_q21), ACTIVE_JOINT_LOWER, ACTIVE_JOINT_UPPER)
+    finally:
+        for gid, mv in zip(meta_opt["obj_geom_id_list"], prev_margins):
+            m_opt.geom_margin[gid] = mv
+        mujoco.mj_forward(m_opt, d_opt)
+
+    min_ho_inf, min_ht_inf = _eval_pose_clearance(
+        m_eval, d_eval, meta_eval, inf_wrist, inf_q16, obj_pose_w
+    )
+    inf_clear = min(min_ho_inf, min_ht_inf)
+    if min_ho_inf >= 0.015 and min_ht_inf >= 0.003:
+        return inf_wrist, inf_q16, inf_clear
+
+    # Hybrid fallback: back off gently from inflated pose or grasp pose, keeping best valid clearance.
+    fb_wrist, fb_q16, fb_clear = _compute_collision_free_pregrasp(
+        m_eval,
+        d_eval,
+        meta_eval,
+        inf_wrist if min_ht_inf >= 0.0 else grasp_wrist_pose,
+        inf_q16 if min_ho_inf > 0.004 else grasp_finger_16,
+        obj_pose_w,
+        contact_nrm_w,
+        cfg,
+    )
+    if fb_clear > inf_clear:
+        return fb_wrist, fb_q16, fb_clear
+    return inf_wrist, inf_q16, inf_clear
 
 
 class NativeApexGraspSynthesizer(GraspSourceAdapter):
@@ -464,7 +680,7 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
 
             # Filter 1: approach feasibility (palm +X not pointing sharply upward from below table).
             palm_inward_z = rot_w2h_mat[:, 2, 0]
-            valid_pose = (palm_inward_z <= 0.35) & (trans_w2h[:, 2] >= self.cfg.table_z + 0.020)
+            valid_pose = (palm_inward_z <= 0.65) & (trans_w2h[:, 2] >= self.cfg.table_z + 0.015)
 
             # Filter 2: contact alignment loss.
             max_dist = torch.sqrt(loss_dist.view(h_num, -1).max(dim=-1)[0])
@@ -486,16 +702,29 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
             )
             valid_mesh = coll_env.check_mesh(skt_o, obj_ids)
 
-            # Filter 4: Batched QP force closure.
-            ext_center = torch.tensor(obj_pose_w[:3], dtype=torch.float32, device=dev).view(1, 3).expand(h_num, 3)
-            ext_wrench = torch.zeros((h_num, 6), dtype=torch.float32, device=dev)
-            ext_wrench[:, 2] = -obj.mass_kg * 9.81
-            _, qp_err = batched_force_closure_qp(
-                o_cp_w, o_cn_w, ext_wrench, ext_center, miu_coef=(0.4, 0.01)
-            )
+            # Filter 4: Batched QP force closure (evaluated only on candidates passing Filters 1-3).
+            pre_valid = valid_pose & valid_loss & valid_plane & valid_mesh
+            pre_idx = torch.where(pre_valid)[0]
+            qp_err = torch.full((h_num,), float("inf"), dtype=torch.float32, device=dev)
+            if len(pre_idx) > 0:
+                ext_center = (
+                    torch.tensor(obj_pose_w[:3], dtype=torch.float32, device=dev)
+                    .view(1, 3)
+                    .expand(len(pre_idx), 3)
+                )
+                ext_wrench = torch.zeros((len(pre_idx), 6), dtype=torch.float32, device=dev)
+                ext_wrench[:, 2] = -max(obj.mass_kg, 0.05) * 9.81
+                _, qp_err_sub = batched_force_closure_qp(
+                    o_cp_w[pre_idx],
+                    o_cn_w[pre_idx],
+                    ext_wrench,
+                    ext_center,
+                    miu_coef=(0.4, 0.01),
+                )
+                qp_err[pre_idx] = qp_err_sub
             valid_qp = qp_err < self.cfg.max_coarse_qp_err
 
-            valid = valid_pose & valid_loss & valid_plane & valid_mesh & valid_qp
+            valid = pre_valid & valid_qp
             counters = {
                 "total": h_num,
                 "pass_pose": int(valid_pose.sum().item()),
@@ -543,9 +772,10 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
         coarse: dict[str, np.ndarray],
         pose_index: int,
         max_per_pair: int,
+        grasp_id_prefix: str | None = None,
     ) -> tuple[list[GraspCandidate], str]:
-        m_opt, d_opt, meta_opt = _build_refinement_scene(obj, obj_pose_w)
-        m_eval, d_eval, meta_eval = _build_native_eval_scene(obj, obj_pose_w)
+        m_opt, d_opt, meta_opt = _build_refinement_scene(obj, obj_pose_w, table_z=self.cfg.table_z)
+        m_eval, d_eval, meta_eval = _build_native_eval_scene(obj, obj_pose_w, table_z=self.cfg.table_z)
 
         q21_tmpl = np.asarray(taxonomy.hand_qpos_21, dtype=np.float64)
         q16_tmpl = np.asarray(taxonomy.finger_qpos, dtype=np.float64)
@@ -561,7 +791,7 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
             g_pose = coarse["grasp_pose"][k].astype(np.float64)
             target_cpn_w = coarse["obj_cpn_w"][k].astype(np.float64)
 
-            # Initialize MuJoCo refinement scene.
+            # Initialize MuJoCo refinement scene at coarse pose + template qpos.
             mujoco.mj_resetData(m_opt, d_opt)
             d_opt.qpos[meta_opt["palm_qadr"] : meta_opt["palm_qadr"] + 7] = g_pose
             for idx, qadr in enumerate(meta_opt["hand_qadr_21"]):
@@ -572,56 +802,94 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
             d_opt.mocap_quat[0] = g_pose[3:7]
             mujoco.mj_forward(m_opt, d_opt)
 
-            # Virtual spring pull (Dexonomy MuJoCo_OptEnv style) respecting couplings.
-            for _ in range(self.cfg.refine_outer_steps):
+            # Express each template contact point in its assigned hand body's local frame (live tracking!).
+            hand_cpn_b = np.zeros((len(taxonomy.contact_bodies), 6), dtype=np.float64)
+            palm_pos0 = d_opt.xpos[meta_opt["palm_body_id"]]
+            palm_rot0 = d_opt.xmat[meta_opt["palm_body_id"]].reshape(3, 3)
+            for ci, bname in enumerate(taxonomy.contact_bodies):
+                bid = meta_opt["body_ids"][bname]
+                b_pos = d_opt.xpos[bid]
+                b_rot = d_opt.xmat[bid].reshape(3, 3)
+                p_w0 = palm_pos0 + palm_rot0 @ palm_cpn_h[ci, :3]
+                n_w0 = palm_rot0 @ palm_cpn_h[ci, 3:6]
+                hand_cpn_b[ci, :3] = b_rot.T @ (p_w0 - b_pos)
+                hand_cpn_b[ci, 3:6] = b_rot.T @ n_w0
+
+            # Virtual spring pull (Dexonomy MuJoCo_OptEnv style) with live body-frame contact tracking.
+            prev_diff = None
+            for ii in range(self.cfg.refine_outer_steps):
                 d_opt.xfrc_applied[:] = 0.0
-                palm_pos = d_opt.xpos[meta_opt["palm_body_id"]]
-                palm_rot = d_opt.xmat[meta_opt["palm_body_id"]].reshape(3, 3)
                 qfrc_pull = np.zeros(m_opt.nv, dtype=np.float64)
+                curr_diff = np.zeros(len(taxonomy.contact_bodies), dtype=np.float64)
                 for ci, bname in enumerate(taxonomy.contact_bodies):
                     bid = meta_opt["body_ids"][bname]
-                    h_pt_w = palm_pos + palm_rot @ palm_cpn_h[ci, :3]
+                    b_pos = d_opt.xpos[bid]
+                    b_rot = d_opt.xmat[bid].reshape(3, 3)
+                    h_pt_w = b_pos + b_rot @ hand_cpn_b[ci, :3]
                     delta = target_cpn_w[ci, :3] - h_pt_w
+                    curr_diff[ci] = float(np.linalg.norm(delta))
                     nrm = target_cpn_w[ci, 3:6]
                     f_n = float(np.dot(delta, nrm)) * nrm
-                    f_t = delta - float(np.dot(delta, nrm)) * nrm
+                    f_t = delta - f_n
                     f_w = 500.0 * f_n + 100.0 * f_t
                     mujoco.mj_applyFT(m_opt, d_opt, f_w, np.zeros(3), h_pt_w, bid, qfrc_pull)
                 d_opt.qfrc_applied[:] = qfrc_pull
-                # Track settled joint targets so actuators hold refined pose smoothly.
                 for idx, qadr in enumerate(meta_opt["active_qadr_16"]):
                     d_opt.ctrl[meta_opt["act_ids_16"][idx]] = float(d_opt.qpos[qadr])
                 for _sub in range(self.cfg.refine_substeps):
                     mujoco.mj_step(m_opt, d_opt)
                 d_opt.qvel[:] = 0.0
 
+                if prev_diff is not None and np.max(prev_diff - curr_diff) < 1e-4:
+                    ho_chk, ht_chk, hh_chk = _collect_opt_contacts(m_opt, d_opt, meta_opt)
+                    min_ho_chk = float(ho_chk["dist"].min()) if len(ho_chk["dist"]) > 0 else 1.0
+                    if min_ho_chk >= -0.005 and ht_chk >= -0.002 and hh_chk >= -0.004 and ii >= 4:
+                        break
+                prev_diff = curr_diff
+
             d_opt.qfrc_applied[:] = 0.0
             mujoco.mj_forward(m_opt, d_opt)
 
-            # Check contact coverage across required_cbody_groups + penetration.
-            min_ho_dist = 1.0
-            min_ht_dist = 1.0
-            contacted_bodies: set[str] = set()
-            for ci in range(d_opt.ncon):
-                c = d_opt.contact[ci]
-                g1, g2 = c.geom1, c.geom2
-                in_h1 = g1 in meta_opt["hand_geom_ids"]
-                in_h2 = g2 in meta_opt["hand_geom_ids"]
-                in_o1 = g1 in meta_opt["obj_geom_ids"]
-                in_o2 = g2 in meta_opt["obj_geom_ids"]
-                if (in_h1 and in_o2) or (in_h2 and in_o1):
-                    min_ho_dist = min(min_ho_dist, float(c.dist))
-                    if c.dist <= 0.004:
-                        hb = m_opt.body(m_opt.geom_bodyid[g1 if in_h1 else g2]).name.removeprefix("hand/")
-                        contacted_bodies.add(hb)
-                elif (in_h1 and g2 == meta_opt["table_geom_id"]) or (in_h2 and g1 == meta_opt["table_geom_id"]):
-                    min_ht_dist = min(min_ht_dist, float(c.dist))
-
-            if min_ho_dist < -0.006 or min_ht_dist < -0.003:
-                last_fail = f"refine_penetration(ho={min_ho_dist:.4f},ht={min_ht_dist:.4f})"
+            # Filter 1 & 2: Penetration + real contact coverage across required_cbody_groups.
+            ho_c, min_ht_dist, min_hh_dist = _collect_opt_contacts(
+                m_opt, d_opt, meta_opt, obj_query_margin=0.0025
+            )
+            min_ho_dist = float(ho_c["dist"].min()) if len(ho_c["dist"]) > 0 else 1.0
+            if min_ho_dist < -0.005 or min_ht_dist < -0.002 or min_hh_dist < -0.004:
+                last_fail = f"refine_penetration(ho={min_ho_dist:.4f},ht={min_ht_dist:.4f},hh={min_hh_dist:.4f})"
                 continue
 
-            # Check proximity for required finger groups (allow tactile pad OR its parent finger link).
+            if len(ho_c["dist"]) < 2:
+                last_fail = f"refine_too_few_contacts(n={len(ho_c['dist'])})"
+                continue
+
+            contact_body_set = set(ho_c["bodies"])
+            contact_region_set = {meta_opt["body_to_region"][b] for b in contact_body_set if b in meta_opt["body_to_region"]}
+            if len(contact_region_set) < 2:
+                last_fail = f"refine_single_region({sorted(contact_region_set)})"
+                continue
+
+            tactile_body_set = {b for b in contact_body_set if "tactile" in b}
+            tactile_region_set = {
+                meta_opt["body_to_region"][b]
+                for b in tactile_body_set
+                if b in meta_opt["body_to_region"]
+            }
+            if len(tactile_region_set) < 2:
+                last_fail = f"refine_tactile_single_region({sorted(tactile_region_set)})"
+                continue
+
+            missing_group = False
+            for rcb in taxonomy.required_cbody_groups:
+                req_regions = {_body_to_region(b) for b in rcb}
+                if not (contact_body_set & set(rcb)) and not (contact_region_set & req_regions):
+                    missing_group = True
+                    break
+            if missing_group:
+                last_fail = f"refine_missing_required_group(got={sorted(contact_region_set)})"
+                continue
+
+            # Extract refined grasp pose & finger qpos.
             palm_pos_r = d_opt.xpos[meta_opt["palm_body_id"]].copy()
             palm_rot_r = d_opt.xmat[meta_opt["palm_body_id"]].reshape(3, 3).copy()
             grasp_wrist = np.concatenate(
@@ -630,42 +898,46 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
             grasp_q21 = np.array([d_opt.qpos[q] for q in meta_opt["hand_qadr_21"]], dtype=np.float32)
             grasp_q16 = np.clip(all_21_to_active_16_qpos(grasp_q21), ACTIVE_JOINT_LOWER, ACTIVE_JOINT_UPPER)
 
-            cp_w_ref = palm_pos_r + (palm_rot_r @ palm_cpn_h[:, :3].T).T
-            cn_w_ref = (palm_rot_r @ palm_cpn_h[:, 3:6].T).T
-            cn_w_ref /= np.maximum(np.linalg.norm(cn_w_ref, axis=-1, keepdims=True), 1e-8)
-
-            # Check each contact point distance to target object surface via nearest contact or coarse.
+            # Filter 3: Real ContactQP force-closure check + coupling-aware squeeze on REAL ho_c contacts!
             obj_com_w = np.asarray(obj_pose_w[:3], dtype=np.float64) + (
                 Rotation.from_quat(obj_pose_w[3:7], scalar_first=True).as_matrix()
                 @ (np.asarray(obj.unit_gravity_center) * np.asarray(obj.scale))
             )
-            squeeze_q16 = _compute_coupling_aware_squeeze(
+            squeeze_q16, refine_qp_res = _compute_coupling_aware_squeeze(
                 m_opt,
                 d_opt,
                 meta_opt,
-                cp_w_ref,
-                cn_w_ref,
-                taxonomy.contact_bodies,
+                ho_c["pos"],
+                ho_c["normal"],
+                ho_c["bodies"],
                 grasp_q16,
                 obj_com_w,
                 obj.mass_kg,
+                squeeze_force_scale=self.cfg.squeeze_force_scale,
             )
+            if refine_qp_res > self.cfg.max_refine_qp_err:
+                last_fail = f"refine_qp_failed(err={refine_qp_res:.3f})"
+                continue
 
-            pre_wrist, pre_q16, pre_clear = _compute_collision_free_pregrasp(
+            # Physics-based obj_margin inflation pregrasp (with geometric backoff fallback).
+            pre_wrist, pre_q16, pre_clear = _compute_inflated_pregrasp(
+                m_opt,
+                d_opt,
+                meta_opt,
                 m_eval,
                 d_eval,
                 meta_eval,
                 grasp_wrist,
                 grasp_q16,
                 obj_pose_w,
-                cn_w_ref,
+                ho_c["normal"],
                 self.cfg,
             )
             if pre_clear < 0.003:
                 last_fail = f"pregrasp_collision(clear={pre_clear:.4f})"
                 continue
 
-            # Stage B3: Physical lift validation using UNMODIFIED native APEX parameters under gravity.
+            # Stage B3: Physical lift + hold validation using UNMODIFIED native APEX under gravity.
             mujoco.mj_resetData(m_eval, d_eval)
             d_eval.qpos[meta_eval["obj_qadr"] : meta_eval["obj_qadr"] + 7] = np.asarray(obj_pose_w, dtype=np.float64)
             d_eval.qpos[meta_eval["palm_qadr"] : meta_eval["palm_qadr"] + 7] = pre_wrist
@@ -682,8 +954,7 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
             r_pre = Rotation.from_quat(pre_wrist[3:7], scalar_first=True)
             r_grp = Rotation.from_quat(grasp_wrist[3:7], scalar_first=True)
 
-            # 3-phase mini physical verification: pregrasp->grasp (60 steps), squeeze (60 steps), lift (120 steps).
-            n_close, n_sqz, n_lift = 60, 60, 120
+            n_close, n_sqz, n_lift, n_hold = 60, 60, 150, 50
             for s in range(n_close):
                 a = (s + 1) / n_close
                 d_eval.mocap_pos[0] = (1.0 - a) * pre_wrist[:3] + a * grasp_wrist[:3]
@@ -710,24 +981,89 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
                     d_eval.ctrl[aid] = float(squeeze_q16[idx])
                 mujoco.mj_step(m_eval, d_eval)
 
-            final_obj_z = float(d_eval.qpos[meta_eval["obj_qadr"] + 2])
-            lift_dz = final_obj_z - init_obj_z
+            lift_dz = float(d_eval.qpos[meta_eval["obj_qadr"] + 2]) - init_obj_z
+            palm_rot_lift = d_eval.xmat[meta_eval["palm_body_id"]].reshape(3, 3).copy()
+            rel_offset_lift_palm = palm_rot_lift.T @ (
+                d_eval.qpos[meta_eval["obj_qadr"] : meta_eval["obj_qadr"] + 3].copy()
+                - d_eval.xpos[meta_eval["palm_body_id"]].copy()
+            )
 
-            # Verify hand-object contact persisted at top of lift.
-            eval_contacts = 0
-            for ci in range(d_eval.ncon):
-                c = d_eval.contact[ci]
-                g1, g2 = c.geom1, c.geom2
-                if (g1 in meta_eval["hand_geom_ids"] and g2 in meta_eval["obj_geom_ids"]) or (
-                    g2 in meta_eval["hand_geom_ids"] and g1 in meta_eval["obj_geom_ids"]
-                ):
-                    eval_contacts += 1
+            hold_min_dz = lift_dz
+            max_rel_slip_m = 0.0
+            tactile_samples = 0
+            tactile_hits = 0
 
-            if lift_dz < 0.04 or eval_contacts < 2:
-                last_fail = f"native_lift_failed(dz={lift_dz:.3f},contacts={eval_contacts})"
+            def _record_eval_sample() -> None:
+                nonlocal hold_min_dz, max_rel_slip_m, tactile_samples, tactile_hits
+                obj_pos_curr = d_eval.qpos[meta_eval["obj_qadr"] : meta_eval["obj_qadr"] + 3]
+                palm_pos_curr = d_eval.xpos[meta_eval["palm_body_id"]]
+                palm_rot_curr = d_eval.xmat[meta_eval["palm_body_id"]].reshape(3, 3)
+                hold_min_dz = min(hold_min_dz, float(obj_pos_curr[2]) - init_obj_z)
+                rel_offset_curr_palm = palm_rot_curr.T @ (obj_pos_curr - palm_pos_curr)
+                rel_slip = float(np.linalg.norm(rel_offset_curr_palm - rel_offset_lift_palm))
+                max_rel_slip_m = max(max_rel_slip_m, rel_slip)
+                _, n_tact_reg, _ = _measure_tactile_pad_regions(m_eval, d_eval, meta_eval, force_thresh_n=0.12)
+                tactile_samples += 1
+                if n_tact_reg >= 2:
+                    tactile_hits += 1
+
+            step_counter = 0
+            for _ in range(n_hold):
+                mujoco.mj_step(m_eval, d_eval)
+                step_counter += 1
+                if step_counter % 5 == 0:
+                    _record_eval_sample()
+
+            n_transfer, n_transfer_hold = 60, 30
+            lifted_pos = grasp_wrist[:3] + np.array([0.0, 0.0, self.cfg.lift_check_height_m])
+            transfer_end_pos = lifted_pos + np.array([0.06, 0.0, 0.0])
+            for s in range(n_transfer):
+                a = (s + 1) / n_transfer
+                d_eval.mocap_pos[0] = (1.0 - a) * lifted_pos + a * transfer_end_pos
+                d_eval.mocap_quat[0] = (
+                    r_grp * Rotation.from_euler("y", 15.0 * a, degrees=True)
+                ).as_quat(scalar_first=True)
+                for idx, aid in enumerate(meta_eval["act_ids_16"]):
+                    d_eval.ctrl[aid] = float(squeeze_q16[idx])
+                mujoco.mj_step(m_eval, d_eval)
+                step_counter += 1
+                if step_counter % 5 == 0:
+                    _record_eval_sample()
+
+            transfer_end_quat = (r_grp * Rotation.from_euler("y", 15.0, degrees=True)).as_quat(scalar_first=True)
+            for _ in range(n_transfer_hold):
+                d_eval.mocap_pos[0] = transfer_end_pos
+                d_eval.mocap_quat[0] = transfer_end_quat
+                for idx, aid in enumerate(meta_eval["act_ids_16"]):
+                    d_eval.ctrl[aid] = float(squeeze_q16[idx])
+                mujoco.mj_step(m_eval, d_eval)
+                step_counter += 1
+                if step_counter % 5 == 0:
+                    _record_eval_sample()
+
+            sustained_tactile_ratio = float(tactile_hits / max(tactile_samples, 1))
+            eval_contacts, _, end_tactile_regions = _measure_tactile_pad_regions(
+                m_eval, d_eval, meta_eval, force_thresh_n=0.12
+            )
+
+            if (
+                lift_dz < 0.10
+                or hold_min_dz < 0.08
+                or max_rel_slip_m > 0.04
+                or sustained_tactile_ratio < 0.75
+                or len(end_tactile_regions) < 2
+            ):
+                last_fail = (
+                    f"native_lift_failed(dz={lift_dz:.3f},hold_min={hold_min_dz:.3f},"
+                    f"slip={max_rel_slip_m:.3f},tact_ratio={sustained_tactile_ratio:.2f},"
+                    f"tact_reg={len(end_tactile_regions)},contacts={eval_contacts})"
+                )
                 continue
 
-            grasp_id = f"{obj.object_id}__{taxonomy.grasp_type}__p{pose_index}_c{k}"
+            if grasp_id_prefix is not None:
+                grasp_id = grasp_id_prefix if max_per_pair == 1 else f"{grasp_id_prefix}_c{k}"
+            else:
+                grasp_id = f"{obj.object_id}__{taxonomy.grasp_type}__p{pose_index}_c{k}"
             cand = GraspCandidate(
                 grasp_id=grasp_id,
                 object_id=obj.object_id,
@@ -742,9 +1078,9 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
                 grasp_finger_qpos=[float(x) for x in grasp_q16],
                 squeeze_wrist_pose=[float(x) for x in grasp_wrist],
                 squeeze_finger_qpos=[float(x) for x in squeeze_q16],
-                target_contact_positions=cp_w_ref.tolist(),
-                target_contact_normals=cn_w_ref.tolist(),
-                target_contact_bodies=list(taxonomy.contact_bodies),
+                target_contact_positions=ho_c["pos"].tolist(),
+                target_contact_normals=ho_c["normal"].tolist(),
+                target_contact_bodies=list(ho_c["bodies"]),
                 source_reference={
                     "route": "route_b_native_dexonomy",
                     "template_id": taxonomy.template_id,
@@ -756,9 +1092,17 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
                     "coarse_max_dist_m": float(coarse["max_dist"][k]),
                     "coarse_max_normal_err": float(coarse["max_norm_err"][k]),
                     "coarse_qp_err": float(coarse["qp_err"][k]),
+                    "refine_qp_err": float(refine_qp_res),
                     "refine_min_ho_dist_m": float(min_ho_dist),
+                    "refine_num_regions": float(len(contact_region_set)),
+                    "refine_tactile_regions": float(len(tactile_region_set)),
                     "pregrasp_clearance_m": float(pre_clear),
                     "native_eval_lift_dz_m": float(lift_dz),
+                    "native_eval_hold_min_dz_m": float(hold_min_dz),
+                    "native_eval_transfer_slip_m": float(max_rel_slip_m),
+                    "native_eval_sustained_tactile_ratio": float(sustained_tactile_ratio),
+                    "native_eval_tactile_regions": float(len(end_tactile_regions)),
+                    "native_eval_regions": float(len(end_tactile_regions)),
                     "native_eval_contacts": float(eval_contacts),
                 },
                 validation_status="valid",
@@ -767,6 +1111,119 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
             candidates.append(cand)
 
         return candidates, ("" if candidates else last_fail)
+
+    def _synthesize_single_template(
+        self,
+        tm_clean: trimesh.Trimesh,
+        obj: ObjectRecord,
+        obj_pose_w: list[float],
+        taxonomy: GraspTaxonomyEntry,
+        *,
+        pose_index: int = 0,
+        max_candidates: int = 1,
+        grasp_id_prefix: str | None = None,
+    ) -> tuple[list[GraspCandidate], dict[str, Any]]:
+        coarse, counters = self._coarse_match_gpu(tm_clean, obj, obj_pose_w, taxonomy)
+        num_coarse = int(coarse["grasp_pose"].shape[0])
+        if num_coarse == 0:
+            if counters["pass_pose"] == 0:
+                reason = "coarse_pose_orientation"
+            elif counters["pass_loss"] == 0:
+                reason = "coarse_geometry_mismatch"
+            elif counters["pass_table"] == 0:
+                reason = "coarse_table_collision"
+            elif counters["pass_mesh"] == 0:
+                reason = "coarse_mesh_penetration"
+            else:
+                reason = "coarse_qp_infeasible"
+            return [], {"counters": counters, "num_coarse": 0, "num_valid": 0, "reason": reason}
+
+        refined, reason = self._refine_and_validate_cpu(
+            obj,
+            obj_pose_w,
+            taxonomy,
+            coarse,
+            pose_index,
+            max_per_pair=max_candidates,
+            grasp_id_prefix=grasp_id_prefix,
+        )
+        return refined, {
+            "counters": counters,
+            "num_coarse": num_coarse,
+            "num_valid": len(refined),
+            "reason": "" if refined else reason,
+        }
+
+    def synthesize_for_case(
+        self,
+        obj: ObjectRecord,
+        obj_pose_w: list[float],
+        taxonomy: GraspTaxonomyEntry,
+        *,
+        pose_index: int = 0,
+        max_candidates: int = 1,
+        grasp_id_prefix: str | None = None,
+    ) -> tuple[list[GraspCandidate], dict[str, Any]]:
+        """Synthesize native APEX 3-state grasps for an exact (object, pose, grasp_type) case."""
+        return self.synthesize_for_case_templates(
+            obj,
+            obj_pose_w,
+            [taxonomy],
+            pose_index=pose_index,
+            max_candidates=max_candidates,
+            grasp_id_prefix=grasp_id_prefix,
+        )
+
+    def synthesize_for_case_templates(
+        self,
+        obj: ObjectRecord,
+        obj_pose_w: list[float],
+        templates: Sequence[GraspTaxonomyEntry],
+        *,
+        pose_index: int = 0,
+        max_candidates: int = 1,
+        grasp_id_prefix: str | None = None,
+    ) -> tuple[list[GraspCandidate], dict[str, Any]]:
+        """Synthesize native APEX 3-state grasps trying a list of templates in order until filled."""
+        tm_clean = trimesh.load(obj.simplified_mesh, force="mesh", process=False)
+        tm_clean = trimesh.Trimesh(
+            vertices=np.asarray(tm_clean.vertices, dtype=np.float32),
+            faces=np.asarray(tm_clean.faces, dtype=np.int32),
+            process=False,
+        )
+        _ = tm_clean.vertex_normals
+
+        cands: list[GraspCandidate] = []
+        best_dbg: dict[str, Any] = {"counters": {}, "num_coarse": 0, "num_valid": 0, "reason": "no_templates"}
+        for tax in templates:
+            if tax.validation_status != "valid":
+                continue
+            rem = max_candidates - len(cands)
+            if rem <= 0:
+                break
+            sub_prefix = (
+                grasp_id_prefix
+                if (grasp_id_prefix is not None and not cands)
+                else (f"{grasp_id_prefix}_t{len(cands)}" if grasp_id_prefix is not None else None)
+            )
+            sub_cands, dbg = self._synthesize_single_template(
+                tm_clean,
+                obj,
+                obj_pose_w,
+                tax,
+                pose_index=pose_index,
+                max_candidates=rem,
+                grasp_id_prefix=sub_prefix,
+            )
+            cands.extend(sub_cands)
+            if sub_cands or best_dbg.get("num_coarse", 0) == 0:
+                best_dbg = dbg
+            if len(cands) >= max_candidates:
+                break
+        best_dbg["num_valid"] = len(cands)
+        if cands:
+            best_dbg["reason"] = ""
+        return cands[:max_candidates], best_dbg
 
     def generate_candidates(
         self,
@@ -787,11 +1244,15 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
         )
         _ = tm_clean.vertex_normals
 
+        grouped: dict[str, list[GraspTaxonomyEntry]] = {}
+        for tax in taxonomies:
+            grouped.setdefault(tax.grasp_type, []).append(tax)
+
         p_indices = list(pose_indices) if pose_indices is not None else [0]
         all_candidates: list[GraspCandidate] = []
         stats_by_type: dict[str, dict[str, Any]] = {}
 
-        for tax in taxonomies:
+        for gtype, tmpls in grouped.items():
             type_cands: list[GraspCandidate] = []
             fail_reasons: list[str] = []
             coarse_total_pass = 0
@@ -799,33 +1260,153 @@ class NativeApexGraspSynthesizer(GraspSourceAdapter):
                 if pidx >= len(obj.stable_tabletop_poses):
                     continue
                 obj_pose_w = obj.stable_tabletop_poses[pidx]
-                coarse, counters = self._coarse_match_gpu(tm_clean, obj, obj_pose_w, tax)
-                coarse_total_pass += counters["pass_qp"]
-                if coarse["grasp_pose"].shape[0] == 0:
-                    if counters["pass_loss"] == 0:
-                        fail_reasons.append("coarse_geometry_mismatch")
-                    elif counters["pass_table"] == 0:
-                        fail_reasons.append("coarse_table_collision")
-                    elif counters["pass_mesh"] == 0:
-                        fail_reasons.append("coarse_mesh_penetration")
-                    else:
-                        fail_reasons.append("coarse_qp_infeasible")
-                    continue
+                for t_idx, tax in enumerate(tmpls):
+                    if tax.validation_status != "valid":
+                        continue
+                    rem = max_per_pair - len(type_cands)
+                    if rem <= 0:
+                        break
+                    coarse, counters = self._coarse_match_gpu(tm_clean, obj, obj_pose_w, tax)
+                    coarse_total_pass += counters["pass_qp"]
+                    if coarse["grasp_pose"].shape[0] == 0:
+                        if counters["pass_pose"] == 0:
+                            fail_reasons.append("coarse_pose_orientation")
+                        elif counters["pass_loss"] == 0:
+                            fail_reasons.append("coarse_geometry_mismatch")
+                        elif counters["pass_table"] == 0:
+                            fail_reasons.append("coarse_table_collision")
+                        elif counters["pass_mesh"] == 0:
+                            fail_reasons.append("coarse_mesh_penetration")
+                        else:
+                            fail_reasons.append("coarse_qp_infeasible")
+                        continue
 
-                refined, reason = self._refine_and_validate_cpu(
-                    obj, obj_pose_w, tax, coarse, pidx, max_per_pair=max_per_pair
-                )
-                type_cands.extend(refined)
-                if reason:
-                    fail_reasons.append(reason)
+                    sub_prefix = (
+                        None
+                        if t_idx == 0
+                        else f"{obj.object_id}__{gtype}__p{pidx}_t{t_idx}"
+                    )
+                    refined, reason = self._refine_and_validate_cpu(
+                        obj,
+                        obj_pose_w,
+                        tax,
+                        coarse,
+                        pidx,
+                        max_per_pair=rem,
+                        grasp_id_prefix=sub_prefix,
+                    )
+                    type_cands.extend(refined)
+                    if reason:
+                        fail_reasons.append(reason)
+                    if len(type_cands) >= max_per_pair:
+                        break
                 if len(type_cands) >= max_per_pair:
                     break
 
             all_candidates.extend(type_cands[:max_per_pair])
-            stats_by_type[tax.grasp_type] = {
+            stats_by_type[gtype] = {
                 "valid": len(type_cands[:max_per_pair]),
                 "coarse_pass_qp": coarse_total_pass,
                 "reason": "" if type_cands else (fail_reasons[0] if fail_reasons else "unknown"),
             }
 
         return all_candidates, stats_by_type
+
+
+def evolve_template_from_candidate(
+    cand: GraspCandidate,
+    base_taxonomy: GraspTaxonomyEntry,
+    *,
+    round_idx: int = 1,
+    fk_model: tuple[mujoco.MjModel, mujoco.MjData] | None = None,
+) -> GraspTaxonomyEntry | None:
+    """Create an evolved native APEX template from a physics-verified GraspCandidate."""
+    q16 = np.clip(
+        np.asarray(cand.grasp_finger_qpos, dtype=np.float32),
+        ACTIVE_JOINT_LOWER,
+        ACTIVE_JOINT_UPPER,
+    )
+    q21 = active_to_all_21_qpos(q16)
+
+    wrist_pose = np.asarray(cand.grasp_wrist_pose, dtype=np.float64)
+    t_palm = wrist_pose[:3]
+    R_palm = Rotation.from_quat(wrist_pose[3:7], scalar_first=True).as_matrix()
+
+    by_pad: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+    for pos_w, nrm_w, bname in zip(
+        cand.target_contact_positions,
+        cand.target_contact_normals,
+        cand.target_contact_bodies,
+    ):
+        clean_b = bname.removeprefix("hand/")
+        if "tactile" not in clean_b:
+            continue
+        p_h = R_palm.T @ (np.asarray(pos_w, dtype=np.float64) - t_palm)
+        n_h = R_palm.T @ np.asarray(nrm_w, dtype=np.float64)
+        n_norm = float(np.linalg.norm(n_h))
+        if n_norm < 1e-8:
+            continue
+        n_h /= n_norm
+        pos_list, nrm_list = by_pad.setdefault(clean_b, ([], []))
+        pos_list.append(p_h)
+        nrm_list.append(n_h)
+
+    tactile_regions = {_body_to_region(b) for b in by_pad}
+    if len(tactile_regions) < 2:
+        return None
+
+    contact_bodies: list[str] = []
+    cpn_palm: list[list[float]] = []
+    for bname, (pos_list, nrm_list) in by_pad.items():
+        p_mean = np.mean(np.stack(pos_list, axis=0), axis=0)
+        n_mean = np.mean(np.stack(nrm_list, axis=0), axis=0)
+        n_norm = float(np.linalg.norm(n_mean))
+        n_mean = nrm_list[0] if n_norm < 1e-8 else (n_mean / n_norm)
+        contact_bodies.append(bname)
+        cpn_palm.append([float(x) for x in p_mean] + [float(x) for x in n_mean])
+
+    if fk_model is None:
+        spec_fk = load_native_apex_spec(
+            with_tactile=False, add_freejoint=False, reset_options_for_scene=False
+        )
+        m_fk = spec_fk.compile()
+        d_fk = mujoco.MjData(m_fk)
+    else:
+        m_fk, d_fk = fk_model
+
+    joint_idx = {m_fk.joint(i).name: i for i in range(m_fk.njnt)}
+    body_idx = {m_fk.body(i).name: i for i in range(m_fk.nbody)}
+    palm_id = body_idx["right_palm_link"]
+
+    mujoco.mj_resetData(m_fk, d_fk)
+    for idx, jname in enumerate(ALL_HAND_JOINTS):
+        d_fk.qpos[m_fk.jnt_qposadr[joint_idx[jname]]] = float(q21[idx])
+    mujoco.mj_forward(m_fk, d_fk)
+    palm_pos = d_fk.xpos[palm_id]
+    palm_rot = d_fk.xmat[palm_id].reshape(3, 3)
+
+    skt_palm: list[list[float]] = []
+    for b0, b1 in _SKELETON_BODY_PAIRS:
+        p0_w = d_fk.xpos[body_idx[b0]]
+        p1_w = d_fk.xpos[body_idx[b1]]
+        p0_h = palm_rot.T @ (p0_w - palm_pos)
+        p1_h = palm_rot.T @ (p1_w - palm_pos)
+        skt_palm.append([float(x) for x in p0_h] + [float(x) for x in p1_h])
+
+    return GraspTaxonomyEntry(
+        grasp_type=base_taxonomy.grasp_type,
+        template_id=f"{base_taxonomy.template_id}__evo{round_idx}_{cand.grasp_id}",
+        family=base_taxonomy.family,
+        feix_id=base_taxonomy.feix_id,
+        description=f"Evolved round-{round_idx} APEX template from verified grasp {cand.grasp_id}.",
+        active_joint_names=list(ACTIVE_FINGER_JOINTS),
+        finger_qpos=[float(x) for x in q16],
+        hand_qpos_21=[float(x) for x in q21],
+        contact_bodies=contact_bodies,
+        contact_points_palm=cpn_palm,
+        required_cbody_groups=list(base_taxonomy.required_cbody_groups),
+        skeleton_segments_palm=skt_palm,
+        surface_contact_error_m=0.0,
+        self_collision_free=True,
+        validation_status="valid",
+    )

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 import gc
+import time
+from typing import Callable
 
 import numpy as np
 import torch
@@ -40,7 +42,12 @@ class ScriptedExecutor(TrajectoryExecutor):
     def __init__(self, cfg: ScriptedExecConfig | None = None) -> None:
         self.cfg = cfg or ScriptedExecConfig()
 
-    def execute_batch(self, requests: list[ExecutionRequest]) -> list[ExecutionResult]:
+    def execute_batch(
+        self,
+        requests: list[ExecutionRequest],
+        *,
+        on_chunk_complete: Callable[[list[ExecutionResult]], None] | None = None,
+    ) -> list[ExecutionResult]:
         if not requests:
             return []
 
@@ -49,14 +56,29 @@ class ScriptedExecutor(TrajectoryExecutor):
         for req in requests:
             grouped[req.obj.object_id].append(req)
 
-        for obj_id, obj_reqs in grouped.items():
+        t0 = time.time()
+        total_objs = len(grouped)
+        done_eps = 0
+        for obj_i, (_obj_id, obj_reqs) in enumerate(grouped.items(), start=1):
             obj = obj_reqs[0].obj
             for start in range(0, len(obj_reqs), self.cfg.max_batch_envs):
                 chunk = obj_reqs[start : start + self.cfg.max_batch_envs]
                 chunk_results = self._execute_object_chunk(obj, chunk)
-                for res in chunk_results:
-                    results_by_ep[res.episode_id] = res
+                done_eps += len(chunk_results)
+                if on_chunk_complete is not None:
+                    on_chunk_complete(chunk_results)
+                else:
+                    for res in chunk_results:
+                        results_by_ep[res.episode_id] = res
+            if obj_i == 1 or obj_i % 20 == 0 or obj_i == total_objs:
+                print(
+                    f"[execute-scripted] obj {obj_i}/{total_objs} | eps={done_eps}/{len(requests)} | "
+                    f"elapsed={time.time() - t0:.1f}s",
+                    flush=True,
+                )
 
+        if on_chunk_complete is not None:
+            return []
         return [results_by_ep[r.episode_id] for r in requests]
 
     def _execute_object_chunk(

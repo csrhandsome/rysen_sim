@@ -39,6 +39,7 @@ class MotionPlannerConfig:
     workspace_max: tuple[float, float, float] = (0.40, 0.40, 0.55)
     table_z: float = 0.0
     rrt_max_iters: int = 350
+    approach_mode: str = "random_init"  # "random_init" | "pregrasp_standoff"
 
 
 def _min_jerk(u: np.ndarray) -> np.ndarray:
@@ -233,34 +234,9 @@ class TrajectoryPlanner:
         sqz_quat = np.asarray(candidate.squeeze_wrist_pose[3:7], dtype=np.float64)
         sqz_q = np.asarray(candidate.squeeze_finger_qpos, dtype=np.float64)
 
-        # Sample random collision-free initial pose around pregrasp hemisphere.
-        init_pos = None
-        init_quat = None
-        for _ in range(80):
-            az = float(rng.uniform(-np.pi, np.pi))
-            rad = float(rng.uniform(0.14, 0.26))
-            p_cand = np.array(
-                [
-                    obj_init_pose[0] + rad * np.cos(az),
-                    obj_init_pose[1] + rad * np.sin(az),
-                    float(rng.uniform(max(self.cfg.table_z + 0.14, obj_top_z + 0.04), obj_top_z + 0.24)),
-                ],
-                dtype=np.float64,
-            )
-            p_cand = np.clip(p_cand, self.cfg.workspace_min, self.cfg.workspace_max)
-            perturb = Rotation.from_rotvec(rng.normal(0.0, 0.25, size=3))
-            q_cand = (perturb * Rotation.from_quat(pre_quat, scalar_first=True)).as_quat(
-                scalar_first=True
-            )
-            if checker.is_state_valid(p_cand, q_cand, allow_object_contact=False, object_clearance_m=0.03):
-                init_pos = p_cand
-                init_quat = q_cand
-                break
+        if self.cfg.approach_mode not in ("random_init", "pregrasp_standoff"):
+            raise ValueError(f"Unsupported approach_mode: {self.cfg.approach_mode}")
 
-        if init_pos is None or init_quat is None:
-            return self._failed_trajectory(ref_id, candidate, obj_init_pose, "failed_random_init")
-
-        init_q = _sample_open_fingers(rng)
         # Compute collision-free standoff pose behind pregrasp along approach axis (biased upward).
         backoff = pre_pos - grp_pos
         bn = float(np.linalg.norm(backoff))
@@ -272,28 +248,82 @@ class TrajectoryPlanner:
         backoff_dir[2] = max(backoff_dir[2], 0.25)
         backoff_dir /= max(float(np.linalg.norm(backoff_dir)), 1e-8)
 
+        d_off_candidates = (
+            (0.08, 0.06, 0.10, 0.12, 0.04, 0.0)
+            if self.cfg.approach_mode == "pregrasp_standoff"
+            else (0.0, 0.03, 0.055, 0.085, 0.12)
+        )
         standoff_pos = None
-        for d_off in (0.0, 0.03, 0.055, 0.085, 0.12):
+        for d_off in d_off_candidates:
             cand_s = np.clip(
                 pre_pos + d_off * backoff_dir,
                 self.cfg.workspace_min,
                 self.cfg.workspace_max,
             )
-            if checker.is_state_valid(cand_s, pre_quat, allow_object_contact=False, object_clearance_m=0.003):
+            if checker.is_state_valid(
+                cand_s, pre_quat, allow_object_contact=False, object_clearance_m=0.003
+            ) and (
+                d_off == 0.0
+                or checker.is_segment_valid(
+                    cand_s,
+                    pre_quat,
+                    pre_pos,
+                    pre_quat,
+                    allow_object_contact=False,
+                    object_clearance_m=0.002,
+                    skip_final_endpoint=True,
+                )
+            ):
                 standoff_pos = cand_s
                 break
         if standoff_pos is None:
             standoff_pos = np.clip(
-                pre_pos + np.array([0.0, 0.0, 0.10], dtype=np.float64),
+                pre_pos + 0.08 * backoff_dir + np.array([0.0, 0.0, 0.04], dtype=np.float64),
                 self.cfg.workspace_min,
                 self.cfg.workspace_max,
             )
 
-        approach_wps = _plan_collision_free_path(
-            checker, init_pos, init_quat, standoff_pos, pre_quat, obj_top_z, self.cfg, rng
-        )
-        if approach_wps is None:
-            return self._failed_trajectory(ref_id, candidate, obj_init_pose, "failed_approach_rrt")
+        if self.cfg.approach_mode == "pregrasp_standoff":
+            init_pos = standoff_pos.copy()
+            init_quat = pre_quat.copy()
+            init_q = pre_q.copy()
+            mid_pos = 0.5 * (standoff_pos + pre_pos)
+            standoff_pos = mid_pos
+            approach_wps = [(init_pos, init_quat), (standoff_pos, pre_quat)]
+        else:
+            # Sample random collision-free initial pose around pregrasp hemisphere.
+            init_pos = None
+            init_quat = None
+            for _ in range(80):
+                az = float(rng.uniform(-np.pi, np.pi))
+                rad = float(rng.uniform(0.14, 0.26))
+                p_cand = np.array(
+                    [
+                        obj_init_pose[0] + rad * np.cos(az),
+                        obj_init_pose[1] + rad * np.sin(az),
+                        float(rng.uniform(max(self.cfg.table_z + 0.14, obj_top_z + 0.04), obj_top_z + 0.24)),
+                    ],
+                    dtype=np.float64,
+                )
+                p_cand = np.clip(p_cand, self.cfg.workspace_min, self.cfg.workspace_max)
+                perturb = Rotation.from_rotvec(rng.normal(0.0, 0.25, size=3))
+                q_cand = (perturb * Rotation.from_quat(pre_quat, scalar_first=True)).as_quat(
+                    scalar_first=True
+                )
+                if checker.is_state_valid(p_cand, q_cand, allow_object_contact=False, object_clearance_m=0.03):
+                    init_pos = p_cand
+                    init_quat = q_cand
+                    break
+
+            if init_pos is None or init_quat is None:
+                return self._failed_trajectory(ref_id, candidate, obj_init_pose, "failed_random_init")
+
+            init_q = _sample_open_fingers(rng)
+            approach_wps = _plan_collision_free_path(
+                checker, init_pos, init_quat, standoff_pos, pre_quat, obj_top_z, self.cfg, rng
+            )
+            if approach_wps is None:
+                return self._failed_trajectory(ref_id, candidate, obj_init_pose, "failed_approach_rrt")
 
         # Assemble trajectory segments.
         pos_segs: list[np.ndarray] = []

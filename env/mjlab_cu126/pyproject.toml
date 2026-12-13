@@ -1,0 +1,38 @@
+[project]
+name = "rysen-env-mjlab-cu126"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "rysen-supermimic",
+    "mjlab[cu126]",
+    "swanlab>=0.10.0",
+    "warp-lang @ file:///home/mirnagroup/code/rysen_sim/env/mjlab_cu126/warp_lang-1.20.0%2Bcu12-py3-none-manylinux_2_28_x86_64.whl",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+override-dependencies = [
+    "warp-lang @ file:///home/mirnagroup/code/rysen_sim/env/mjlab_cu126/warp_lang-1.20.0%2Bcu12-py3-none-manylinux_2_28_x86_64.whl",
+]
+
+[tool.uv.sources]
+rysen-supermimic = { path = "../..", editable = true }
+mjlab = { path = "../../third_party/mjlab", editable = true }
+warp-lang = { url = "https://github.com/NVIDIA/warp/releases/download/v1.20.0/warp_lang-1.20.0%2Bcu12-py3-none-manylinux_2_28_x86_64.whl" }
+torch = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com/"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true

@@ -78,69 +78,82 @@ class DatasetWriter:
         self.references_dir.mkdir(parents=True, exist_ok=True)
         self.grasps_dir.mkdir(parents=True, exist_ok=True)
 
-    def write_bundle(
+    def write_static_metadata(
         self,
         candidates: list[GraspCandidate],
         references: list[ReferenceTrajectory],
-        results: list[ExecutionResult],
-    ) -> dict[str, Any]:
-        write_jsonl(self.grasps_dir / "candidates.jsonl", [c.to_dict() for c in candidates])
+        *,
+        skip_existing: bool = False,
+    ) -> dict[str, str]:
+        cand_path = self.grasps_dir / "candidates.jsonl"
+        if not (skip_existing and cand_path.is_file()):
+            write_jsonl(cand_path, [c.to_dict() for c in candidates])
 
         ref_rel_by_id: dict[str, str] = {}
         for ref in references:
             rel = f"references/{ref.ref_id}.npz"
-            save_reference_npz(ref, self.root_dir / rel)
+            ref_path = self.root_dir / rel
+            if not (skip_existing and ref_path.is_file()):
+                save_reference_npz(ref, ref_path)
             ref_rel_by_id[ref.ref_id] = rel
+        return ref_rel_by_id
 
+    def write_episode(self, res: ExecutionResult, reference_path: str) -> EpisodeManifestRow:
+        ep_rel = f"episodes/{res.episode_id}.npz"
+        np.savez_compressed(self.root_dir / ep_rel, **res.arrays)
+        s_cnt = int(res.arrays["timestamps_s"].shape[0])
+        t_cnt = int(res.arrays["actuator_force"].shape[0])
+        return EpisodeManifestRow(
+            schema_version=SCHEMA_VERSION,
+            episode_id=res.episode_id,
+            ref_id=res.ref_id,
+            grasp_id=res.grasp_id,
+            object_id=res.object_id,
+            grasp_type=res.grasp_type,
+            template_id=str(res.metadata.get("template_id", "")),
+            executor_type=res.executor_type,
+            success=res.metrics.success,
+            failure_reason=res.metrics.failure_reason,
+            num_states=s_cnt,
+            num_actions=t_cnt,
+            control_hz=res.control_hz,
+            physics_dt=res.physics_dt,
+            episode_path=ep_rel,
+            reference_path=reference_path,
+            metrics=res.metrics.to_dict(),
+        )
+
+    def finalize_manifest(
+        self,
+        rows: list[EpisodeManifestRow],
+        *,
+        num_candidates: int,
+        num_references: int,
+    ) -> dict[str, Any]:
         manifest_rows: list[str] = []
         success_count = 0
         fail_counts: dict[str, int] = defaultdict(int)
         by_type: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "success": 0})
-
-        for res in results:
-            ep_rel = f"episodes/{res.episode_id}.npz"
-            np.savez_compressed(self.root_dir / ep_rel, **res.arrays)
-            s_cnt = int(res.arrays["timestamps_s"].shape[0])
-            t_cnt = int(res.arrays["actuator_force"].shape[0])
-            row = EpisodeManifestRow(
-                schema_version=SCHEMA_VERSION,
-                episode_id=res.episode_id,
-                ref_id=res.ref_id,
-                grasp_id=res.grasp_id,
-                object_id=res.object_id,
-                grasp_type=res.grasp_type,
-                template_id=str(res.metadata.get("template_id", "")),
-                executor_type=res.executor_type,
-                success=res.metrics.success,
-                failure_reason=res.metrics.failure_reason,
-                num_states=s_cnt,
-                num_actions=t_cnt,
-                control_hz=res.control_hz,
-                physics_dt=res.physics_dt,
-                episode_path=ep_rel,
-                reference_path=ref_rel_by_id.get(res.ref_id, ""),
-                metrics=res.metrics.to_dict(),
-            )
+        for row in rows:
             manifest_rows.append(row.to_json())
-            by_type[res.grasp_type]["total"] += 1
-            if res.metrics.success:
+            by_type[row.grasp_type]["total"] += 1
+            if row.success:
                 success_count += 1
-                by_type[res.grasp_type]["success"] += 1
+                by_type[row.grasp_type]["success"] += 1
             else:
-                fail_counts[res.metrics.failure_reason or "unknown"] += 1
+                fail_counts[row.failure_reason or "unknown"] += 1
 
         (self.root_dir / "manifest.jsonl").write_text(
             "\n".join(manifest_rows) + ("\n" if manifest_rows else ""),
             encoding="utf-8",
         )
-
         summary = {
             "schema_version": SCHEMA_VERSION,
-            "num_candidates": len(candidates),
-            "num_references": len(references),
-            "num_episodes": len(results),
+            "num_candidates": num_candidates,
+            "num_references": num_references,
+            "num_episodes": len(rows),
             "num_success": success_count,
-            "success_rate": (success_count / len(results)) if results else 0.0,
+            "success_rate": (success_count / len(rows)) if rows else 0.0,
             "by_grasp_type": dict(by_type),
             "failure_reasons": dict(fail_counts),
         }
@@ -148,6 +161,21 @@ class DatasetWriter:
             json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         return summary
+
+    def write_bundle(
+        self,
+        candidates: list[GraspCandidate],
+        references: list[ReferenceTrajectory],
+        results: list[ExecutionResult],
+    ) -> dict[str, Any]:
+        ref_rel_by_id = self.write_static_metadata(candidates, references)
+        rows = [
+            self.write_episode(res, ref_rel_by_id.get(res.ref_id, ""))
+            for res in results
+        ]
+        return self.finalize_manifest(
+            rows, num_candidates=len(candidates), num_references=len(references)
+        )
 
 
 class DatasetReader:

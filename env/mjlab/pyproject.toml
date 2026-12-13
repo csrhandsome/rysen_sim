@@ -5,6 +5,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "rysen-supermimic",
     "mjlab[cu130]",
+    "swanlab>=0.10.0",
 ]
 
 [tool.uv]

@@ -388,6 +388,19 @@ def validate_tabletop_poses_physics(
     }
 
 
+def _relocate_asset_path(path_str: str) -> str:
+    """Resolve an object asset path locally when registry JSONL came from another host."""
+    if not path_str or Path(path_str).exists():
+        return path_str
+    marker = "assets/objects/"
+    idx = path_str.find(marker)
+    if idx != -1:
+        candidate = REPO_ROOT / path_str[idx:]
+        if candidate.exists():
+            return str(candidate)
+    return path_str
+
+
 class ObjectRegistry:
     """Query interface over object_registry.jsonl."""
 
@@ -397,7 +410,16 @@ class ObjectRegistry:
 
     @classmethod
     def load(cls, path: Path = DEFAULT_REGISTRY_DIR / "object_registry.jsonl") -> ObjectRegistry:
-        return cls([ObjectRecord.from_dict(r) for r in read_jsonl(path)])
+        records: list[ObjectRecord] = []
+        for row in read_jsonl(path):
+            rec = ObjectRecord.from_dict(row)
+            rec.visual_mesh = _relocate_asset_path(rec.visual_mesh)
+            rec.collision_xml = _relocate_asset_path(rec.collision_xml)
+            rec.simplified_mesh = _relocate_asset_path(rec.simplified_mesh)
+            rec.info_json = _relocate_asset_path(rec.info_json)
+            rec.tabletop_pose_json = _relocate_asset_path(rec.tabletop_pose_json)
+            records.append(rec)
+        return cls(records)
 
     def get(self, object_id: str) -> ObjectRecord:
         return self._by_id[object_id]
