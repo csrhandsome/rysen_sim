@@ -1,0 +1,16 @@
+task: cube-reorient
+algorithm: ppo
+max_iterations: 2000
+log_interval: 50
+save_interval: 400
+critic_hidden: [512, 512, 256, 128]
+actor_hidden: [512, 256, 128]
+ppo_rollout_steps: 64
+ppo_epochs: 4
+ppo_minibatches: 16
+ppo_lr: 0.00015
+ppo_gamma: 0.996
+ppo_init_std: 0.50
+ppo_std_min: 0.12
+ppo_entropy: 0.0015
+tactile_mode: none

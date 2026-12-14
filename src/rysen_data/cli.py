@@ -679,6 +679,9 @@ _RL_TEACHER_CLI_DEFAULTS: dict[str, object] = {
     "state_pool_dataset": None,
     "successful_state_pool_dataset": None,
     "t0_prob": 0.50,
+    "residual_mode": None,
+    "reverse_curriculum": None,
+    "force619": None,
     "grasp_acquisition_reward": False,
     "initial_checkpoint": None,
     "exploration_std": 0.10,
@@ -745,6 +748,9 @@ def _cmd_train_rl_teacher(args: argparse.Namespace) -> None:
         state_pool_dir=pool_dir,
         successful_state_pool_dir=args.successful_state_pool_dataset,
         t0_prob=args.t0_prob,
+        residual_mode=args.residual_mode or "full",
+        reverse_curriculum=bool(args.reverse_curriculum),
+        force619=bool(args.force619),
         grasp_acquisition_reward=args.grasp_acquisition_reward,
         initial_checkpoint=args.initial_checkpoint,
         exploration_std=args.exploration_std,
@@ -778,6 +784,8 @@ def _cmd_execute_rl(args: argparse.Namespace) -> None:
         "--approach-residual-gain",
         str(args.approach_residual_gain),
     ]
+    if args.residual_mode:
+        extra_args.extend(["--residual-mode", args.residual_mode])
     if args.checkpoint:
         extra_args.extend(["--checkpoint", str(args.checkpoint)])
     if args.meta_path:
@@ -795,6 +803,7 @@ def _cmd_execute_rl(args: argparse.Namespace) -> None:
                 checkpoint_path=args.checkpoint,
                 meta_path=args.meta_path,
                 zero_residual=args.zero_residual,
+                residual_mode=args.residual_mode,
                 approach_residual_gain=args.approach_residual_gain,
                 track_tabletop_displacement=args.track_tabletop_displacement,
                 device=args.device,
@@ -1379,6 +1388,9 @@ def main() -> None:
     p_trn.add_argument("--out", default=None)
     p_trn.add_argument("--state-pool-dataset", default=None)
     p_trn.add_argument("--successful-state-pool-dataset", default=None)
+    p_trn.add_argument("--residual-mode", choices=["full", "finger", "contact", "contact22"])
+    p_trn.add_argument("--force619", action=argparse.BooleanOptionalAction, default=None)
+    p_trn.add_argument("--reverse-curriculum", action=argparse.BooleanOptionalAction, default=None)
     p_trn.add_argument("--t0-prob", type=float, default=0.50)
     p_trn.add_argument("--grasp-acquisition-reward", action="store_true")
     p_trn.add_argument("--initial-checkpoint", default=None, help="Initialize actor and critic from a teacher checkpoint")
@@ -1437,6 +1449,7 @@ def main() -> None:
     p_erl.add_argument("--run-dir", required=True)
     p_erl.add_argument("--checkpoint", default=None)
     p_erl.add_argument("--meta-path", default=None)
+    p_erl.add_argument("--residual-mode", choices=["full", "finger", "contact", "contact22"])
     p_erl.add_argument("--zero-residual", action="store_true")
     p_erl.add_argument("--approach-residual-gain", type=float, default=1.0)
     p_erl.add_argument("--track-tabletop-displacement", action="store_true")

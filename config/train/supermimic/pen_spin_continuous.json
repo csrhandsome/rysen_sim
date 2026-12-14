@@ -1,0 +1,9 @@
+{
+  "groups": [
+    "01_single_axis",
+    "02_continuous_single_axis",
+    "03_continuous_multi_axis",
+    "04_stable_grasp_rotation",
+    "05_multi_axis_two_rotations"
+  ]
+}

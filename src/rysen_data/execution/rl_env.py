@@ -221,6 +221,21 @@ class ResidualActionSpec:
     ema_alpha: float = 0.60
 
 
+def restrict_residual(action: torch.Tensor, phase: torch.Tensor, mode: str) -> torch.Tensor:
+    """Map policy outputs or EMA history to the 22-D reference command layout."""
+    if mode == "full":
+        return action
+    active = ((phase >= PHASE_TO_ID["close"]) & (phase <= PHASE_TO_ID["transfer"]))[:, None]
+    if mode == "contact22":
+        return torch.where(active, action, 0.0)
+    if mode not in ("finger", "contact"):
+        raise ValueError(f"Unknown residual mode {mode}")
+    fingers = action[:, -16:]
+    if mode == "contact":
+        fingers = torch.where(active, fingers, 0.0)
+    return torch.nn.functional.pad(fingers, (6, 0))
+
+
 def apply_residual_action(
     raw_action: torch.Tensor,
     prev_smoothed_action: torch.Tensor,
@@ -485,11 +500,16 @@ def build_tracking_observations_v3(
     obb_extents: torch.Tensor,
     tip_surf_dist: torch.Tensor,
     tip_to_surf_local: torch.Tensor,
+    force619: torch.Tensor | None = None,
     **v2_kwargs: Any,
 ) -> TensorDict:
     """Extend v2_local_priv (341/346-D) with BPS geometry + OBB + live fingertip-surface cues (+87-D -> 428/433-D)."""
     td = build_tracking_observations_v2(**v2_kwargs)
     geom_extra = torch.cat([bps_feat, obb_extents, tip_surf_dist, tip_to_surf_local], dim=-1)
+    if force619 is not None:
+        if force619.shape[-1] != 619:
+            raise ValueError(f"Expected 619 taxels, got {force619.shape}")
+        geom_extra = torch.cat([geom_extra, torch.tanh(force619 / 2.0)], dim=-1)
     return TensorDict(
         {
             "actor": torch.cat([td["actor"], geom_extra], dim=-1),
@@ -519,6 +539,8 @@ class MultiObjectTrackingEnv(VecEnv):
         state_pool_dir: Path | str | None = None,
         successful_state_pool_dir: Path | str | None = None,
         t0_prob: float = 0.50,
+        residual_mode: str = "full",
+        reverse_curriculum: bool = False,
         curriculum_total_steps: int = 1_500_000,
         grasp_acquisition_reward: bool = False,
         obs_version: str = "v1",
@@ -536,13 +558,15 @@ class MultiObjectTrackingEnv(VecEnv):
             and (state_pool_dir is None or not Path(state_pool_dir).is_dir())
         ):
             raise ValueError("An existing base state pool dataset is required to add successful rollouts.")
-        if obs_version not in ("v1", "v2_local_priv", "v3_dexx_geom"):
+        if obs_version not in ("v1", "v2_local_priv", "v3_dexx_geom", "v4_force619"):
             raise ValueError(f"Unsupported obs_version: {obs_version}")
         if reward_mode not in ("phys_rsi", "aligned_v2", "dexx_imitation"):
             raise ValueError(f"Unsupported reward_mode: {reward_mode}")
 
         self.num_envs = int(num_envs)
-        self.num_actions = 22
+        self.residual_mode = residual_mode
+        self.reverse_curriculum = reverse_curriculum
+        self.num_actions = 22 if residual_mode in ("full", "contact22") else 16
         self.device = torch.device(device)
         self._device_str = device
         self.physics_dt = float(physics_dt)
@@ -585,7 +609,7 @@ class MultiObjectTrackingEnv(VecEnv):
             sensors=build_tactile_sensor_cfgs(
                 robot_entity="robot",
                 object_entity="object",
-                include_619=False,  # 16 pads (palm+5 fingers) during fast RL rollouts
+                include_619=obs_version == "v4_force619",
             ),
             spec_fn=lambda sc_spec: add_se3_wrist_weld(
                 sc_spec,
@@ -820,8 +844,8 @@ class MultiObjectTrackingEnv(VecEnv):
             "state_pool_snapshots": len(self._state_pool.all_snapshots) if self._state_pool else 0,
         }
 
-        self._prev_action = torch.zeros((self.num_envs, self.num_actions), device=self.device)
-        self._smoothed_action = torch.zeros((self.num_envs, self.num_actions), device=self.device)
+        self._prev_action = torch.zeros((self.num_envs, 22), device=self.device)
+        self._smoothed_action = torch.zeros((self.num_envs, 22), device=self.device)
         self._ep_rew_sum = torch.zeros(self.num_envs, device=self.device)
         self._last_success_rate = 0.0
 
@@ -864,6 +888,12 @@ class MultiObjectTrackingEnv(VecEnv):
 
     def _curriculum_phase_weights(self) -> np.ndarray:
         """Interpolate RSI phase sampling from later stages early toward uniform across phases."""
+        if self.reverse_curriculum:
+            # RSI_PHASE_TAGS order: pregrasp, close, lift, hold.
+            progress = self._global_env_steps / self._curriculum_total_steps
+            if progress < 0.25:
+                return np.array([0., 0., 0.5, 0.5])
+            return np.array([0.8, 0.2, 0., 0.])
         alpha = min(1.0, float(self._global_env_steps) / (0.5 * self._curriculum_total_steps))
         w_early = np.array([0.15, 0.25, 0.30, 0.30], dtype=np.float64)
         w_unif = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float64)
@@ -880,6 +910,8 @@ class MultiObjectTrackingEnv(VecEnv):
         if not avail_phases:
             return None
         probs = np.array([weights[i] for i in avail_phases], dtype=np.float64)
+        if not probs.any():
+            return None  # Fall back to the full reference for missing phases.
         probs = probs / probs.sum()
         chosen_p = int(self._rng.choice(avail_phases, p=probs))
         pool = self._state_pool.flat_indices[(ref_idx, chosen_p)]
@@ -904,11 +936,14 @@ class MultiObjectTrackingEnv(VecEnv):
             use_rsi = torch.ones(n, device=self.device, dtype=torch.bool)
         else:
             new_refs = self._sample_ref_indices(env_ids)
-            if self._state_pool is None or self._t0_prob >= 1.0:
+            t0_prob = self._t0_prob
+            if self.reverse_curriculum:
+                t0_prob = float(self._global_env_steps >= 0.5 * self._curriculum_total_steps)
+            if self._state_pool is None or t0_prob >= 1.0:
                 use_rsi = torch.zeros(n, device=self.device, dtype=torch.bool)
                 snap_t = torch.zeros(n, device=self.device, dtype=torch.long)
             else:
-                want_rsi = self._rng.random(n) >= self._t0_prob
+                want_rsi = self._rng.random(n) >= t0_prob
                 snap_list: list[int] = []
                 rsi_mask_list: list[bool] = []
                 for idx_i, r_val in enumerate(new_refs.tolist()):
@@ -1021,7 +1056,7 @@ class MultiObjectTrackingEnv(VecEnv):
         t_curr = torch.minimum(self.episode_length_buf, self._ref_len[r_idx] - 1)
         t_next = torch.minimum(t_curr + 1, self._ref_len[r_idx] - 1)
 
-        tf = extract_tactile_and_forces(self.scene, self.sim, self.robot, include_619=False)
+        tf = extract_tactile_and_forces(self.scene, self.sim, self.robot, include_619=self._obs_version == "v4_force619")
         hand_q_21 = self.robot.data.joint_pos[:, self._ent_to_canon]
         hand_dq_21 = self.robot.data.joint_vel[:, self._ent_to_canon]
         r_pose = self.robot.data.root_link_pose_w
@@ -1031,7 +1066,7 @@ class MultiObjectTrackingEnv(VecEnv):
         o_vel = self.obj_ent.data.root_link_vel_w
 
         # K=4 future lookahead offsets.
-        k_off_vals = (1, 3, 6, 12) if self._obs_version in ("v2_local_priv", "v3_dexx_geom") else (1, 3, 6, 10)
+        k_off_vals = (1, 3, 6, 12) if self._obs_version in ("v2_local_priv", "v3_dexx_geom", "v4_force619") else (1, 3, 6, 10)
         k_offsets = torch.tensor(k_off_vals, device=self.device, dtype=torch.long)
         t_fut = torch.minimum(
             t_curr.unsqueeze(1) + k_offsets.unsqueeze(0),
@@ -1043,7 +1078,7 @@ class MultiObjectTrackingEnv(VecEnv):
         # Extract hand-only qfrc_actuator (21 DOFs in canon order).
         qfrc_hand = tf["qfrc_actuator"][:, 6:][:, self._ent_to_canon]
 
-        if self._obs_version in ("v2_local_priv", "v3_dexx_geom"):
+        if self._obs_version in ("v2_local_priv", "v3_dexx_geom", "v4_force619"):
             fut_exp_obj = self._ref_exp_obj[r_idx.unsqueeze(1), t_fut]
             region_force_mag = compute_region_force_mags_torch(
                 tf["tactile_pad_obj_force_w"], self._palm_pad_col, self._finger_pad_cols
@@ -1104,11 +1139,12 @@ class MultiObjectTrackingEnv(VecEnv):
                 contact_force_thresh_n=self._eval_cfg.contact_force_thresh_n,
                 critic_accum_obs=critic_accum_obs,
             )
-            if self._obs_version == "v3_dexx_geom":
+            if self._obs_version in ("v3_dexx_geom", "v4_force619"):
                 tip_surf_dist, tip_to_surf_local = compute_tip_to_surface_torch(
                     tip_pos_w, o_pose[:, :3], o_pose[:, 3:7], r_pose[:, 3:7], self._env_surf_pts
                 )
                 return build_tracking_observations_v3(
+                    force619=tf["tactile_619_obj_normal"] if self._obs_version == "v4_force619" else None,
                     bps_feat=self._env_bps_feat,
                     obb_extents=self._env_obb_extents,
                     tip_surf_dist=tip_surf_dist,
@@ -1156,6 +1192,9 @@ class MultiObjectTrackingEnv(VecEnv):
         r_idx = self._env_ref_idx
         t_next = torch.minimum(self.episode_length_buf + 1, self._ref_len[r_idx] - 1)
 
+        phase = self._ref_phase[r_idx, t_next]
+        actions = restrict_residual(actions, phase, self.residual_mode)
+        self._smoothed_action = restrict_residual(self._smoothed_action, phase, self.residual_mode)
         cmd_pos, cmd_quat, cmd_q16, smoothed = apply_residual_action(
             actions,
             self._smoothed_action,
@@ -1166,6 +1205,8 @@ class MultiObjectTrackingEnv(VecEnv):
             self._q16_high,
             self.action_spec,
         )
+        if self.residual_mode in ("finger", "contact"):
+            cmd_quat = self._ref_w_quat[r_idx, t_next]
         self.sim.data.mocap_pos[:, self.mocap_id] = cmd_pos
         self.sim.data.mocap_quat[:, self.mocap_id] = cmd_quat
         self.robot.data.write_ctrl(cmd_q16)
@@ -1644,6 +1685,8 @@ class ShardedMultiObjectTrackingEnv(VecEnv):
         state_pool_dir: Path | str | None = None,
         successful_state_pool_dir: Path | str | None = None,
         t0_prob: float = 0.50,
+        residual_mode: str = "full",
+        reverse_curriculum: bool = False,
         curriculum_total_steps: int = 1_500_000,
         grasp_acquisition_reward: bool = False,
         obs_version: str = "v1",
@@ -1662,7 +1705,9 @@ class ShardedMultiObjectTrackingEnv(VecEnv):
         self._references = references
         self.max_objects_per_shard = int(max_objects_per_shard)
         self.num_envs = int(num_envs)
-        self.num_actions = 22
+        self.residual_mode = residual_mode
+        self.reverse_curriculum = reverse_curriculum
+        self.num_actions = 22 if residual_mode in ("full", "contact22") else 16
         self.device = torch.device(device)
         self._device_str = device
         self.physics_dt = float(physics_dt)
@@ -1798,6 +1843,8 @@ class ShardedMultiObjectTrackingEnv(VecEnv):
             action_spec=self.action_spec,
             prebuilt_state_pool=shard_pool,
             t0_prob=self._t0_prob,
+            residual_mode=self.residual_mode,
+            reverse_curriculum=self.reverse_curriculum,
             curriculum_total_steps=self._curriculum_total_steps,
             grasp_acquisition_reward=self._grasp_acquisition_reward,
             obs_version=self._obs_version,

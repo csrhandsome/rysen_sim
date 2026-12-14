@@ -1,0 +1,34 @@
+# Stage D2 multi-object RL teacher training configuration.
+# Used via: rysen-data train-rl-teacher --config config/train/rl_teacher.yaml
+# Any CLI flag passed explicitly overrides the corresponding value below.
+
+run_dir: data/datasets/dexonomy/native_apex_batch2_1000obj_33types/splits/train
+state_pool_dataset: data/datasets/dexonomy/native_apex_batch2_1000obj_33types/splits/train/dataset_pd
+
+# Training length: 13 shards * 10 iters/shard = 130 iters per shard epoch.
+# 1560 iterations = 12 full shard epochs (3x the previous 520-iter runs).
+iterations: 1560
+num_envs: 192
+max_objects_per_shard: 64
+shard_rotate_iters: 10
+save_interval: 100
+
+# Optimization & exploration
+recipe: dexx_geom_only
+num_experts: 6
+lr_schedule: adaptive
+learning_rate: 0.0003
+desired_kl: 0.05
+exploration_std: 0.06
+t0_prob: 0.50
+
+# Runtime & logging
+seed: 42
+device: cuda:0
+swanlab_project: rysen-rl-teacher
+swanlab_mode: online
+
+# Keep wrist targets fixed. Only correct fingers from close through transfer.
+residual_mode: contact
+# Overrides t0_prob. First 25% lift/hold, next 25% pregrasp/close, last 50% T0.
+reverse_curriculum: true

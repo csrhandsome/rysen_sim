@@ -42,6 +42,7 @@ from .rl_env import (
     ResidualActionSpec,
     ShardedMultiObjectTrackingEnv,
     apply_residual_action,
+    restrict_residual,
     build_tracking_observations,
     build_tracking_observations_v2,
     build_tracking_observations_v3,
@@ -169,6 +170,9 @@ def train_rl_teacher(
     state_pool_dir: Path | str | None = None,
     successful_state_pool_dir: Path | str | None = None,
     t0_prob: float = 0.50,
+    residual_mode: str = "full",
+    reverse_curriculum: bool = False,
+    force619: bool = False,
     grasp_acquisition_reward: bool = False,
     initial_checkpoint: Path | str | None = None,
     exploration_std: float = 0.10,
@@ -291,7 +295,15 @@ def train_rl_teacher(
 
     unique_obj_ids = sorted({r.object_id for r in references})
     use_sharded = max_objects_per_shard is not None and len(unique_obj_ids) > int(max_objects_per_shard)
-    curriculum_steps = max(1, int(num_envs * num_steps_per_env * max_iterations * 0.8))
+    if force619:
+        if obs_version != "v3_dexx_geom":
+            raise ValueError("force619 requires a geometry recipe")
+        obs_version = "v4_force619"
+    if residual_mode not in ("full", "finger", "contact", "contact22"):
+        raise ValueError("Invalid residual_mode")
+    if reverse_curriculum and (not state_pool_dir or not Path(state_pool_dir).is_dir()):
+        raise ValueError("Reverse curriculum requires a PD state pool")
+    curriculum_steps = max(1, int(num_envs * num_steps_per_env * max_iterations * (1 if reverse_curriculum else 0.8)))
     if use_sharded:
         env: MultiObjectTrackingEnv | ShardedMultiObjectTrackingEnv = ShardedMultiObjectTrackingEnv(
             objects_by_id=objects_by_id,
@@ -302,6 +314,8 @@ def train_rl_teacher(
             state_pool_dir=state_pool_dir,
             successful_state_pool_dir=successful_state_pool_dir,
             t0_prob=t0_prob,
+            residual_mode=residual_mode,
+            reverse_curriculum=reverse_curriculum,
             curriculum_total_steps=curriculum_steps,
             grasp_acquisition_reward=grasp_acquisition_reward,
             obs_version=obs_version,
@@ -319,6 +333,8 @@ def train_rl_teacher(
             state_pool_dir=state_pool_dir,
             successful_state_pool_dir=successful_state_pool_dir,
             t0_prob=t0_prob,
+            residual_mode=residual_mode,
+            reverse_curriculum=reverse_curriculum,
             curriculum_total_steps=curriculum_steps,
             grasp_acquisition_reward=grasp_acquisition_reward,
             obs_version=obs_version,
@@ -429,6 +445,8 @@ def train_rl_teacher(
             "config": {
                 "recipe": recipe,
                 "obs_version": obs_version,
+                "residual_mode": residual_mode,
+                "reverse_curriculum": reverse_curriculum,
                 "reward_mode": reward_mode,
                 "num_envs": num_envs,
                 "max_iterations": max_iterations,
@@ -549,6 +567,8 @@ def train_rl_teacher(
             "actor_obs_dim": int(sample_obs["actor"].shape[-1]),
             "critic_obs_dim": int(sample_obs["critic"].shape[-1]),
             "num_actions": env.num_actions,
+            "residual_mode": residual_mode,
+            "reverse_curriculum": reverse_curriculum,
             "actor_cfg": train_cfg["actor"],
             "algo_cfg": train_cfg["algorithm"],
             "obs_groups": train_cfg["obs_groups"],
@@ -624,6 +644,7 @@ class RLExecConfig:
     max_batch_envs: int = 16
     include_619: bool = True
     criteria: EvalCriteriaConfig = field(default_factory=EvalCriteriaConfig)
+    residual_mode: str | None = None
     approach_residual_gain: float = 1.0
     track_tabletop_displacement: bool = False
 
@@ -635,6 +656,7 @@ class RLTrackingExecutor(TrajectoryExecutor):
         if not 0.0 <= cfg.approach_residual_gain <= 1.0:
             raise ValueError("approach_residual_gain must be between 0 and 1.")
         self.cfg = cfg
+        self.residual_mode = cfg.residual_mode or "full"
         if cfg.zero_residual:
             self._meta = {}
             self._action_spec = ResidualActionSpec()
@@ -653,6 +675,13 @@ class RLTrackingExecutor(TrajectoryExecutor):
             else ckpt_path.parent / "rl_teacher_meta.json"
         )
         self._meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.residual_mode = cfg.residual_mode or self._meta.get("residual_mode", "full")
+        if self._meta.get("obs_version") == "v4_force619" and not cfg.include_619:
+            raise ValueError("This policy requires 619 force sensors. Remove --no-619.")
+        if self._meta["num_actions"] == 16 and self.residual_mode in ("full", "contact22"):
+            raise ValueError("A 16-D policy cannot produce wrist actions")
+        if self.residual_mode != "full" and cfg.track_tabletop_displacement:
+            raise ValueError("Wrist tracking offsets conflict with fixed wrist mode")
         self._action_spec = ResidualActionSpec(**self._meta["action_spec"])
 
         dummy_obs = TensorDict(
@@ -891,7 +920,7 @@ class RLTrackingExecutor(TrajectoryExecutor):
         q16_high = torch.tensor(ACTIVE_JOINT_UPPER, device=dev, dtype=torch.float32)
         obj_mass_t = torch.full((n_envs,), obj.mass_kg, device=dev, dtype=torch.float32)
         obj_scale_t = torch.tensor(obj.scale, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_envs, 3)
-        if obs_version == "v3_dexx_geom":
+        if obs_version in ("v3_dexx_geom", "v4_force619"):
             surf_np, bps_np, obb_np = compute_object_geometry_features(obj)
             obj_surf_t = torch.tensor(surf_np, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_envs, -1, -1)
             obj_bps_t = torch.tensor(bps_np, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_envs, -1)
@@ -990,7 +1019,7 @@ class RLTrackingExecutor(TrajectoryExecutor):
                 )
 
             qfrc_hand = tf["qfrc_actuator"][:, 6:][:, ent_to_canon]
-            if obs_version in ("v2_local_priv", "v3_dexx_geom"):
+            if obs_version in ("v2_local_priv", "v3_dexx_geom", "v4_force619"):
                 t_curr_t = torch.minimum(torch.full((n_envs,), k_step, device=dev, dtype=torch.long), lengths_t - 1)
                 t_next_t = torch.minimum(t_curr_t + 1, lengths_t - 1)
                 t_fut_t = torch.minimum(
@@ -1039,12 +1068,13 @@ class RLTrackingExecutor(TrajectoryExecutor):
                     wrist_wrench=tf["wrist_wrench_constraint"],
                     contact_force_thresh_n=self.cfg.criteria.contact_force_thresh_n,
                 )
-                if obs_version == "v3_dexx_geom":
+                if obs_version in ("v3_dexx_geom", "v4_force619"):
                     assert obj_surf_t is not None and obj_bps_t is not None and obj_obb_t is not None
                     tip_surf_dist, tip_to_surf_local = compute_tip_to_surface_torch(
                         tip_pos_w, o_pose[:, :3], o_pose[:, 3:7], r_pose[:, 3:7], obj_surf_t
                     )
                     return build_tracking_observations_v3(
+                        force619=tf["tactile_619_obj_normal"] if obs_version == "v4_force619" else None,
                         bps_feat=obj_bps_t,
                         obb_extents=obj_obb_t,
                         tip_surf_dist=tip_surf_dist,
@@ -1139,6 +1169,9 @@ class RLTrackingExecutor(TrajectoryExecutor):
                             for k_j in range(k_cnt):
                                 g_bucket["weight_sum"][k_j] += float(w_i[k_j])
                             g_bucket["argmax_counts"][a_i] += 1
+                phase_next = phase_t[:, k + 1]
+                raw_act = restrict_residual(raw_act, phase_next, self.residual_mode)
+                smoothed_action = restrict_residual(smoothed_action, phase_next, self.residual_mode)
                 control_action = raw_act
                 if self.cfg.approach_residual_gain != 1.0:
                     approaching = phase_t[:, k + 1] <= PHASE_TO_ID["pregrasp"]
@@ -1169,6 +1202,8 @@ class RLTrackingExecutor(TrajectoryExecutor):
                     q16_high,
                     self._action_spec,
                 )
+                if self.residual_mode in ("finger", "contact"):
+                    cmd_quat = wrist_quat_t[:, k + 1]
                 prev_action = raw_act.clone()
 
                 act_buf["action_policy"].append(control_action.cpu().numpy().astype(np.float32))

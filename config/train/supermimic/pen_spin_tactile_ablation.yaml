@@ -1,0 +1,31 @@
+# Section 7.4 Tactile Encoder Ablation (exactly 3 arms sharing frozen WM + Teacher):
+#   Arm 0 (Baseline): tactile_mode = none
+#   Arm 1 (Exp 1):    tactile_mode = mlp
+#   Arm 2 (Exp 2):    tactile_mode = cnn
+task: pen-spin
+algorithm: distill
+max_iterations: 400
+log_interval: 20
+save_interval: 200
+distill_rollout_steps: 16
+distill_epochs: 4
+distill_minibatches: 8
+distill_lr: 0.0003
+dagger_beta_start: 0.8
+dagger_beta_end: 0.0
+tactile_history: 1
+tactile_embed_dim: 64
+tactile_sensor_name: tactile_619_obj
+arms:
+  baseline:
+    wm: frozen
+    teacher: frozen
+    tactile_mode: none
+  exp1_mlp:
+    wm: frozen
+    teacher: frozen
+    tactile_mode: mlp
+  exp2_cnn:
+    wm: frozen
+    teacher: frozen
+    tactile_mode: cnn

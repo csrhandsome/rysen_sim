@@ -1,0 +1,28 @@
+# Fast convergence verification config before launching full 8000-iter upstream schedule
+task: pen-spin
+algorithm: supermimic
+max_iterations: 350
+log_interval: 25
+save_interval: 100
+buffer_steps: 512
+warmup_steps: 32
+utd: 0.5
+wm_only_iters: 50
+failure_warmup_iters: 40
+wm_window: 6
+wm_batch: 1024
+wm_batches: 8
+wm_hidden: [512, 512, 512]
+pi_batch: 1024
+horizon: 8
+max_horizon: 12
+horizon_ramp_iters: 200
+critic_hidden: [512, 512, 256]
+actor_hidden: [256, 256, 128]
+lr: 0.0003
+wm_lr: 0.0003
+actor_lr: 0.0002
+action_noise: 0.10
+tactile_mode: none
+tactile_embed_dim: 64
+tactile_sensor_name: tactile_619_obj
